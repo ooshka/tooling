@@ -119,13 +119,13 @@ revai resolve THREAD | reopen THREAD           local status
 revai queue MESSAGE                            mark a draft ready to post
 revai sync                                     pull remote, re-anchor local threads
 revai post [MESSAGE | --queued] [--dry-run]    send queued drafts
-revai import PR_REVIEW_DIR                     one-off migration from markdown
 revai gc                                       archive reviews of closed PRs
 ```
 
 "Waiting on" is derived from each thread's last message: a thread whose last
-message is from the developer (or a remote user, for threads the developer has
-asked the agent to watch) is waiting on the agent.
+message is a private developer message is waiting on the agent. The agent never
+replies to remote messages on its own; it joins a remote thread only when the
+developer writes a private message there asking it to.
 
 ### Anchoring
 
@@ -144,9 +144,9 @@ asked the agent to watch) is waiting on the agent.
   actions; replies are nested under each comment's `comments`.
 - Post: `POST .../pull-requests/{id}/comments` with `text`, an optional
   `anchor` for inline comments, and an optional `parent: {id}` for replies.
-- Auth: an HTTP access token read from `$REVAI_BITBUCKET_TOKEN` or a file under
-  `$XDG_CONFIG_HOME/revai/`, never from the data directory or a repository.
-  Verify with a test post that a read-scoped token can comment.
+- Auth: an HTTP access token read from `$BITBUCKET_READ_TOKEN`, never from the
+  data directory or a repository. Verify with a test post that a read-scoped
+  token can comment.
 
 ### Posting
 
@@ -177,8 +177,8 @@ asked the agent to watch) is waiting on the agent.
 - The thread float shows the timeline (public messages and private messages
   styled apart) with a compose area for the next message.
 - Keymaps keep the current `<leader>m` layout where it still applies.
-- Lives in this repository under `nvim/` as a plugin, loaded by the user's
-  config.
+- Lives in the user's Neovim config (`~/.config/nvim`), not in this
+  repository. The CLI's `--json` output is the only interface between them.
 
 ## Implementation steps
 
@@ -189,25 +189,21 @@ Each step ends with tests passing and the tool usable at that level.
 2. **Store.** Data model, repository and review resolution, atomic thread I/O,
    `status`, `list`, `show`, `new`, `reply`, `amend`, `resolve`. Fixture tests
    for every command.
-3. **Import.** `revai import` from existing `pr_review/*.md` files (dev, agent
-   and `A:`/`D:`/`!` lines), so current reviews carry over.
-4. **Neovim client.** Signs, thread float, quickfix and navigation on top of
-   the CLI; retire `user/review.lua`.
-5. **Agent.** Background queue and session handling against the CLI; the
+3. **Neovim client.** Signs, thread float, quickfix and navigation on top of
+   the CLI, in `~/.config/nvim`; retire `user/review.lua`.
+4. **Agent.** Background queue and session handling against the CLI; the
    `revai-review` and `revai-discuss` skills; retire the `pr-*` skills.
-6. **Local anchoring.** Deterministic re-anchoring in `revai sync` for local
+5. **Local anchoring.** Deterministic re-anchoring in `revai sync` for local
    threads, with orphan marking.
-7. **Bitbucket read.** PR discovery, activities fetch, remote threads in the
+6. **Bitbucket read.** PR discovery, activities fetch, remote threads in the
    store, sync on project open. Tests against recorded API responses.
-8. **Bitbucket post.** Drafts, queueing, `revai post`, the Neovim confirmation
+7. **Bitbucket post.** Drafts, queueing, `revai post`, the Neovim confirmation
    flow, failure handling. Confirm token scope first.
-9. **Housekeeping.** `revai gc`, branch-to-PR review renames, packaging for
+8. **Housekeeping.** `revai gc`, branch-to-PR review renames, packaging for
    installation with `pipx`.
 
 ## Open questions
 
-- Whether remote threads should ever be waiting on the agent automatically,
-  or only when the developer asks.
 - How resolved and outdated remote threads appear in signs and quickfix.
 - Packaging alongside Hive and the Neovim config across workstations (tracked
   outside this project).
