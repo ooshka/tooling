@@ -29,7 +29,7 @@ the agent that never leaves the machine.
             ┌──────────────┐   ┌──────────────────┐
             │   Neovim UI  │   │ Agent (claude -p)│
             │ signs, float,│   │ skills: review,  │
-            │ quickfix     │   │ discuss          │
+            │ quickfix     │   │ reply, post      │
             └──────┬───────┘   └────────┬─────────┘
                    │  revai CLI (JSON)  │
                    └─────────┬──────────┘
@@ -46,9 +46,10 @@ the agent that never leaves the machine.
   is the only component that reads or writes review data.
 - **Neovim** is a view over `revai list` / `revai show`. Writing a comment adds
   a message through the CLI; there is no file editing.
-- **The agent** is a headless `claude -p` session per review, allowed only
-  `Bash(revai *)` plus read-only code access. Skills describe how to review and
-  discuss, and the three or four commands to use.
+- **The background agent** is a headless `claude -p` session per review,
+  allowed only `Bash(revai *)` plus read-only code access. It never posts.
+- **Posting** runs in an interactive agent session the developer starts, which
+  previews every queued message before sending.
 
 ### Data model
 
@@ -64,24 +65,23 @@ Thread
 Message
   id
   author        dev | agent | remote:<username>
-  visibility    private | public
+  kind          comment | send
   body          markdown
   created_at    ISO 8601
-  remote_id     Bitbucket comment id (public messages only)
-  posted_from   id of the private draft this was published from
-  state         draft | queued | posted | failed (outgoing messages only)
-  error         last post error, when state is failed
+  send          { state: queued|posted|failed, remote_id, error } (kind send)
 ```
 
-- Messages are append-only. The only mutation is `amend` on your own unsent
-  draft.
-- A thread with `origin: remote` mirrors a Bitbucket thread; its public messages
-  are owned by sync. Private messages may be added to any thread.
-- Posting turns a draft into a public message with `remote_id` and
-  `posted_from`, so the private discussion and the published reply sit together
+- Messages are append-only and ordered by creation; nothing edits an existing
+  message except sync (remote messages) and posting (the `send` block).
+- `comment` messages from dev and agent are private. Messages from
+  `remote:<username>` are public and owned by sync.
+- A `send` message is the developer's decision to post. Its body is fixed when
+  it is created: `! <text>` uses `<text>`; a bare `!` copies the body of the
+  message immediately before it, whatever its author. Posting fills in
+  `remote_id`, so the private discussion and the published comment sit together
   in one timeline.
-- A local thread that gets posted gains a `remote` block; from then on sync
-  owns its public messages too.
+- A local thread whose first `send` is posted gains a `remote` block; later
+  sends in that thread post as replies.
 
 ### Storage
 
@@ -113,17 +113,16 @@ revai status                                   current review, counts, session
 revai list [--waiting-on agent|dev] [--path P] [--origin O] [--all]
 revai show THREAD | --all                      rendered thread(s)
 revai new --path P --lines A-B [--side old] [--as agent] < body
-revai reply THREAD --as dev|agent [--draft] < body
-revai amend MESSAGE < body                     unsent drafts only
+revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a send
 revai resolve THREAD | reopen THREAD           local status
-revai queue MESSAGE                            mark a draft ready to post
 revai sync                                     pull remote, re-anchor local threads
-revai post [MESSAGE | --queued] [--dry-run]    send queued drafts
+revai post [MESSAGE | --queued] [--dry-run]    send queued messages
 revai gc                                       archive reviews of closed PRs
 ```
 
 "Waiting on" is derived from each thread's last message: a thread whose last
-message is a private developer message is waiting on the agent. The agent never
+message is a developer `comment` is waiting on the agent; a `send` never is.
+The agent never
 replies to remote messages on its own; it joins a remote thread only when the
 developer writes a private message there asking it to.
 
@@ -135,6 +134,8 @@ developer writes a private message there asking it to.
   snippet matches exactly once, move there; otherwise map the line through
   `git diff <sha> HEAD`. A thread that still cannot be placed is marked
   `orphaned`, with the agent as an optional fallback to place it.
+
+Sync is only ever run on request, never on a schedule.
 
 ### Bitbucket Data Center
 
@@ -150,10 +151,12 @@ developer writes a private message there asking it to.
 
 ### Posting
 
-- The agent never posts. Drafts become `queued` only through a developer
-  action, and `revai post` sends only queued messages.
-- Neovim steps through queued messages in a float (post / edit / skip) before
-  calling `revai post`.
+- Only `send` messages are posted, and only the developer creates them.
+- Polishing happens in the discussion: asked to polish, the agent replies with
+  only the comment text, so a bare `!` after it queues exactly that text.
+- The `revai-post` skill runs in an interactive session: it previews each
+  queued message (`revai post --dry-run`), and posts only after the developer
+  confirms. The background agent is never allowed to run `revai post`.
 - A failed post leaves the message `failed` with its error; nothing is marked
   posted without a `remote_id` from Bitbucket.
 
@@ -165,17 +168,27 @@ developer writes a private message there asking it to.
 - Skills:
   - `revai-review`: review the change, creating threads with `--as agent`, and
     skip issues already raised in remote threads.
-  - `revai-discuss`: reply to every thread waiting on the agent; on request,
-    write a polished public draft for a thread.
-- Queueing and status (pending, unread) stay in the Neovim client, keyed by
+  - `revai-reply`: reply to every thread waiting on the agent. When asked to
+    polish, reply with only the comment text, ready to post, with no preamble;
+    anything else to say goes in a separate message before it.
+  - `revai-post`: interactive; preview and post queued messages.
+- Neovim starts the background agent automatically on every developer
+  `comment`. While a run is pending, further replies do not start new runs:
+  the next run answers every waiting thread.
+- Run queueing and status (pending, unread) stay in the Neovim client, keyed by
   thread id.
 
 ### Neovim client
 
 - Signs and quickfix built from `revai list --json`, coloured by origin and
   marked by state (agent working, unread, waiting on you, queued, orphaned).
-- The thread float shows the timeline (public messages and private messages
-  styled apart) with a compose area for the next message.
+- A thread opens as a read-only timeline (author, time, public and private
+  styled apart) with a compose buffer below it. Saving or closing the compose
+  buffer adds the text as a developer message; empty text adds nothing. There
+  are no prefixes: everything typed is the developer's, and only `!` has
+  meaning.
+- The timeline re-renders when the thread changes, so agent replies appear in
+  place.
 - Keymaps keep the current `<leader>m` layout where it still applies.
 - Lives in the user's Neovim config (`~/.config/nvim`), not in this
   repository. The CLI's `--json` output is the only interface between them.
@@ -187,18 +200,20 @@ Each step ends with tests passing and the tool usable at that level.
 1. **Scaffold.** Package layout, CLI entry point, test runner, CI-free
    `make test`.
 2. **Store.** Data model, repository and review resolution, atomic thread I/O,
-   `status`, `list`, `show`, `new`, `reply`, `amend`, `resolve`. Fixture tests
+   `status`, `list`, `show`, `new`, `reply` (including sends), `resolve`. Fixture tests
    for every command.
-3. **Neovim client.** Signs, thread float, quickfix and navigation on top of
-   the CLI, in `~/.config/nvim`; retire `user/review.lua`.
-4. **Agent.** Background queue and session handling against the CLI; the
-   `revai-review` and `revai-discuss` skills; retire the `pr-*` skills.
+3. **Neovim client.** Signs, timeline and compose windows, quickfix and
+   navigation on top of the CLI, in `~/.config/nvim`; retire
+   `user/review.lua`.
+4. **Agent.** Background queue, automatic runs on developer replies, session
+   handling against the CLI; the `revai-review` and `revai-reply` skills;
+   retire the `pr-*` skills.
 5. **Local anchoring.** Deterministic re-anchoring in `revai sync` for local
    threads, with orphan marking.
 6. **Bitbucket read.** PR discovery, activities fetch, remote threads in the
-   store, sync on project open. Tests against recorded API responses.
-7. **Bitbucket post.** Drafts, queueing, `revai post`, the Neovim confirmation
-   flow, failure handling. Confirm token scope first.
+   store, manual `revai sync`. Tests against recorded API responses.
+7. **Bitbucket post.** `revai post` with dry-run previews, the `revai-post`
+   skill, failure handling. Confirm token scope first.
 8. **Housekeeping.** `revai gc`, branch-to-PR review renames, packaging for
    installation with `pipx`.
 
