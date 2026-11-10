@@ -24,10 +24,13 @@ type Anchor struct {
 	SHA     *string `json:"sha"`
 }
 
+// Remote links a thread to its Bitbucket comment thread.
 type Remote struct {
 	CommentID int    `json:"comment_id"`
 	Version   int    `json:"version"`
-	State     string `json:"state"`
+	State     string `json:"state"` // open | resolved
+	// Outdated: Bitbucket no longer places the comment on the current diff.
+	Outdated bool `json:"outdated,omitempty"`
 }
 
 type Send struct {

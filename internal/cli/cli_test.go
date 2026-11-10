@@ -26,6 +26,8 @@ type fixture struct {
 	review  string
 	claude  string
 	environ []string
+	// Bitbucket server and token for sync.
+	bitbucketURL, bitbucketToken string
 }
 
 func newFixture(t *testing.T, remote string) *fixture {
@@ -75,7 +77,8 @@ func (f *fixture) git(args ...string) {
 func (f *fixture) run(stdin *string, argv ...string) (int, string, string) {
 	var out, errb bytes.Buffer
 	env := Env{Stdout: &out, Stderr: &errb, Cwd: f.cwd, DataHome: f.data, StdinTTY: stdin == nil,
-		Agent: f.agent, Review: f.review, Claude: f.claude, Environ: f.environ}
+		Agent: f.agent, Review: f.review, Claude: f.claude, Environ: f.environ,
+		BitbucketURL: f.bitbucketURL, BitbucketToken: f.bitbucketToken}
 	if stdin != nil {
 		env.Stdin = strings.NewReader(*stdin)
 	}

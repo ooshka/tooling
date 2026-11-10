@@ -106,10 +106,23 @@ func DescribeReviewKey(key string) string {
 }
 
 type Meta struct {
+	// Branch is the branch under review, when the review has one.
+	Branch  string   `json:"branch,omitempty"`
 	Base    *string  `json:"base"`
 	Head    *string  `json:"head"`
-	PRID    *int     `json:"pr_id"`
+	PR      *PR      `json:"pr"`
 	Session *Session `json:"session"`
+}
+
+// PR is the pull request a review belongs to, as last seen on the remote.
+type PR struct {
+	ID     int    `json:"id"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
+	URL    string `json:"url"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Synced string `json:"synced"`
 }
 
 // Session is the review's agent session and the running cost of every
@@ -124,6 +137,8 @@ type Review struct {
 	Key      string
 	Path     string
 	RepoRoot string
+	// Branch is the branch the review was resolved from, if any.
+	Branch string
 }
 
 func (r Review) ThreadsDir() string { return filepath.Join(r.Path, "threads") }
@@ -170,7 +185,33 @@ func (r Review) Ensure() error {
 	if r.Exists() {
 		return nil
 	}
-	return WriteJSON(r.MetaPath(), Meta{})
+	return WriteJSON(r.MetaPath(), Meta{Branch: r.Branch})
+}
+
+// Delete removes a thread.
+func (r Review) Delete(id string) error {
+	p, err := r.ThreadPath(id)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Rename moves the review to key, so a branch review becomes its PR's
+// review. It refuses when a review already exists under key.
+func (r Review) Rename(key string) (Review, error) {
+	next := r
+	next.Key, next.Path = key, filepath.Join(filepath.Dir(r.Path), key)
+	if _, err := os.Stat(next.Path); err == nil {
+		return r, Error{fmt.Sprintf("cannot rename review %s: %s already exists", r.Key, key)}
+	}
+	if !r.Exists() {
+		return next, nil
+	}
+	return next, os.Rename(r.Path, next.Path)
 }
 
 func (r Review) ThreadPath(id string) (string, error) {
@@ -275,22 +316,54 @@ func Resolve(dir, dataHome, override string) (Review, error) {
 	if err != nil {
 		return Review{}, err
 	}
-	var key string
+	base := filepath.Join(DataRoot(dataHome), repoKey)
+	var key, branch string
 	switch {
 	case override == "":
-		branch := gitx.CurrentBranch(root)
-		if branch == "" {
+		if branch = gitx.CurrentBranch(root); branch == "" {
 			return Review{}, Error{"detached HEAD: pass --review"}
 		}
-		key = BranchReviewKey(branch)
-	case strings.HasPrefix(override, "pr-"), strings.HasPrefix(override, "branch-"):
+	case strings.HasPrefix(override, "pr-"):
 		key = override
+	case strings.HasPrefix(override, "branch-"):
+		key = override
+		if b, err := url.PathUnescape(strings.TrimPrefix(override, "branch-")); err == nil {
+			branch = b
+		}
 	case isDigits(override):
 		key = "pr-" + override
 	default:
-		key = BranchReviewKey(override)
+		branch = override
 	}
-	return Review{Key: key, Path: filepath.Join(DataRoot(dataHome), repoKey, key), RepoRoot: root}, nil
+	if key == "" {
+		key = reviewForBranch(base, branch)
+	}
+	return Review{Key: key, Path: filepath.Join(base, key), RepoRoot: root, Branch: branch}, nil
+}
+
+// reviewForBranch is the key of the branch's review: its PR review once it
+// has one, otherwise the branch review.
+func reviewForBranch(base, branch string) string {
+	key := BranchReviewKey(branch)
+	if _, err := os.Stat(filepath.Join(base, key)); err == nil {
+		return key
+	}
+	metas, _ := filepath.Glob(filepath.Join(base, "pr-*", "review.json"))
+	best := ""
+	for _, p := range metas {
+		var m Meta
+		if ReadJSON(p, &m) != nil || m.Branch != branch {
+			continue
+		}
+		k := filepath.Base(filepath.Dir(p))
+		if best == "" || (m.PR != nil && m.PR.State == "OPEN") {
+			best = k
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return key
 }
 
 func isDigits(s string) bool {

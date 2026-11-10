@@ -98,7 +98,8 @@ $XDG_DATA_HOME/revai/                       (default ~/.local/share/revai)
 - The repository key comes from the git remote URL, so clones and worktrees of
   one repository share a store.
 - The review key is the PR id when one exists, otherwise the branch. A branch
-  review is renamed to its PR key when the PR is first seen.
+  review is renamed to its PR key when `sync` first sees the PR, and
+  `review.json` keeps the branch so the branch still resolves to it.
 - Every write goes to a temporary file followed by a rename. One file per
   thread keeps concurrent writers (Neovim, agent, sync) off each other's data.
 - The data directory is plain JSON so it can be backed up or synced between
@@ -118,7 +119,7 @@ revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a 
 revai resolve THREAD | reopen THREAD           local status
 revai read THREAD                              mark seen (replying as dev does too)
 revai sync                                     re-anchor local threads (and pull remote)
-revai post [MESSAGE | --queued] [--dry-run]    send queued messages
+revai post [--dry-run]                         send queued (and retry failed) sends
 revai context [--set]                          the agent's brief (stdin with --set)
 revai agent review|reply|cancel|reset          run, stop or reset the review agent
 revai gc                                       archive reviews of closed PRs
@@ -152,15 +153,35 @@ Sync is only ever run on request, never on a schedule.
 
 ### Bitbucket Data Center
 
-- Find the PR:
-  `GET /rest/api/1.0/projects/{key}/repos/{slug}/pull-requests?at=refs/heads/<branch>&direction=OUTGOING`
-- Read comments: `GET .../pull-requests/{id}/activities`, keeping `COMMENTED`
-  actions; replies are nested under each comment's `comments`.
+- Server: `$BITBUCKET_URL`, else `git config revai.bitbucketUrl` (the HTTP
+  base, e.g. `http://host:7990`, since clones use ssh), else the origin URL
+  when it is an http(s) clone URL. Project and repo come from the origin URL.
+- Find the PR: the one recorded in `review.json`, the `pr-<id>` key, or
+  `GET /rest/api/1.0/projects/{key}/repos/{slug}/pull-requests?at=refs/heads/<branch>&direction=OUTGOING&state=ALL`,
+  preferring an open PR.
+- Read comments: `GET .../pull-requests/{id}/activities` (paged), keeping
+  `COMMENTED`/`ADDED` actions; replies are nested under each comment's
+  `comments`. Activities are only roughly newest first, so threads are sorted
+  by creation time.
+- Each root comment becomes thread `bb<comment id>` (origin `remote`), its
+  replies flattened into messages ordered by time with private messages
+  interleaved. The anchor comes from the comment (`fileType` TO is the new
+  side, FROM the old); `orphaned` becomes `remote.outdated`, and those threads
+  get no sign. `threadResolved` sets `remote.state`, and the thread's status
+  follows it whenever it changes. A deleted comment's messages are dropped;
+  the thread goes too unless it has private messages, in which case it is
+  orphaned. Comments that are posted sends are not duplicated, and replies to
+  them join the local thread that posted them.
 - Post: `POST .../pull-requests/{id}/comments` with `text`, an optional
   `anchor` for inline comments, and an optional `parent: {id}` for replies.
+  An inline anchor takes the last line of the thread's range, `diffType`
+  `EFFECTIVE`, and the `lineType` the PR's diff gives that line. Bitbucket
+  accepts lines outside the diff and does not check `lineType`, so revai
+  checks instead: a new-side file must match the PR's latest commit, or the
+  send fails asking for a push or fetch.
 - Auth: an HTTP access token read from `$BITBUCKET_READ_TOKEN`, never from the
-  data directory or a repository. Verify with a test post that a read-scoped
-  token can comment.
+  data directory or a repository. A read-scoped token can comment, as its
+  owner: commenting needs only repository read access.
 
 ### Posting
 
@@ -171,7 +192,10 @@ Sync is only ever run on request, never on a schedule.
   post instructions: it previews each queued message (`revai post --dry-run`),
   and posts only after the developer confirms. The background agent is never allowed to run `revai post`.
 - A failed post leaves the message `failed` with its error; nothing is marked
-  posted without a `remote_id` from Bitbucket.
+  posted without a `remote_id` from Bitbucket. The next `revai post` retries
+  it. A failure stops the rest of that thread's sends, so replies keep their
+  order; other threads still post. Orphaned threads without a remote comment
+  are refused.
 
 ### Agent
 
@@ -239,11 +263,12 @@ Each step ends with tests passing and the tool usable at that level.
    store, manual `revai sync`. Tests against recorded API responses.
 7. **Bitbucket post.** `revai post` with dry-run previews, the interactive
    post session and its instructions, failure handling. Confirm token scope first.
-8. **Housekeeping.** `revai gc`, branch-to-PR review renames, release builds
+8. **Housekeeping.** `revai gc`, release builds
    and installation with `go install`.
 
 ## Open questions
 
-- How resolved and outdated remote threads appear in signs and quickfix.
+- Whether outdated remote threads should be re-placed locally (their old
+  line through the diff) instead of losing their sign.
 - Packaging alongside Hive and the Neovim config across workstations (tracked
   outside this project).

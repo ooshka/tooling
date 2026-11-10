@@ -36,6 +36,10 @@ type Env struct {
 	Claude  string
 	Model   string
 	Environ []string
+	// BitbucketURL overrides the repository's revai.bitbucketUrl git config;
+	// BitbucketToken is the HTTP access token.
+	BitbucketURL   string
+	BitbucketToken string
 }
 
 func OSEnv() Env {
@@ -50,7 +54,9 @@ func OSEnv() Env {
 		Agent:  os.Getenv(agent.EnvAgent) != "",
 		Review: os.Getenv(agent.EnvReview),
 		Claude: os.Getenv("REVAI_CLAUDE"), Model: os.Getenv("REVAI_AGENT_MODEL"),
-		Environ: os.Environ(),
+		Environ:        os.Environ(),
+		BitbucketURL:   os.Getenv("BITBUCKET_URL"),
+		BitbucketToken: os.Getenv("BITBUCKET_READ_TOKEN"),
 	}
 }
 
@@ -99,11 +105,12 @@ func commands() []command {
 		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }, true},
 		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }, true},
 		{"read", "mark THREAD read", nil, cmdRead, true},
-		{"sync", "re-place local threads in the working tree", nil, cmdSync, true},
+		{"sync", "pull the PR's comments and re-place local threads", []flagSpec{{name: "local"}}, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
 		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
+		{"post", "post messages to Bitbucket", []flagSpec{{name: "dry-run"}}, cmdPost, true},
 	}
 }
 
@@ -334,7 +341,7 @@ func cmdStatus(c *ctx) error {
 	}
 	data := map[string]any{
 		"review": r.Key, "path": r.Path, "exists": r.Exists(), "agent": run,
-		"base": meta.Base, "head": meta.Head, "pr_id": meta.PRID, "session": meta.Session,
+		"base": meta.Base, "head": meta.Head, "pr": meta.PR, "session": meta.Session,
 		"counts": counts,
 	}
 	session := "-"
@@ -744,11 +751,20 @@ func cmdSync(c *ctx) error {
 	if err != nil {
 		return err
 	}
+	var remote *remoteReport
+	if !c.args.has("local") {
+		if remote, err = syncRemote(c, &r); err != nil {
+			return err
+		}
+	}
 	rep, err := reanchor.Local(r)
 	if err != nil {
 		return err
 	}
 	var text []string
+	if remote != nil {
+		text = append(text, remote.text()...)
+	}
 	for _, m := range rep.Moved {
 		text = append(text, fmt.Sprintf("moved     %s  %s -> %s (%s)", m.ID, m.From, m.To, m.How))
 	}
@@ -758,7 +774,7 @@ func cmdSync(c *ctx) error {
 	for _, o := range rep.Orphaned {
 		text = append(text, fmt.Sprintf("orphaned  %s  %s", o.ID, o.At))
 	}
-	text = append(text, fmt.Sprintf("%d moved, %d restored, %d orphaned, %d unchanged",
+	text = append(text, fmt.Sprintf("local: %d moved, %d restored, %d orphaned, %d unchanged",
 		len(rep.Moved), len(rep.Restored), len(rep.Orphaned), rep.Unchanged))
-	return c.emit(map[string]any{"local": rep}, strings.Join(text, "\n"))
+	return c.emit(map[string]any{"review": r.Key, "remote": remote, "local": rep}, strings.Join(text, "\n"))
 }

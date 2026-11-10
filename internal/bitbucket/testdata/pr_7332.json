@@ -1,0 +1,23 @@
+{
+ "id": 7332,
+ "version": 410,
+ "title": "Example change",
+ "state": "OPEN",
+ "fromRef": {
+  "id": "refs/heads/feature/example",
+  "displayId": "feature/example",
+  "latestCommit": "32cede47470a04c54eb35f655190cc8c43985a4d"
+ },
+ "toRef": {
+  "id": "refs/heads/main",
+  "displayId": "main",
+  "latestCommit": "09ee599692b4e79a853d1f348028c534c6198a38"
+ },
+ "links": {
+  "self": [
+   {
+    "href": "http://bitbucket.example.com/projects/PROJ/repos/widget/pull-requests/7332"
+   }
+  ]
+ }
+}

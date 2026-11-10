@@ -1,0 +1,324 @@
+package cli
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// fakeBitbucket serves PR 7332 of proj/widget from the bitbucket package's
+// fixtures; tests edit the returned activities between syncs.
+type fakeBitbucket struct {
+	srv        *httptest.Server
+	activities []map[string]any
+	noPR       bool
+	posts      []map[string]any
+}
+
+func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
+	t.Helper()
+	fb := &fakeBitbucket{}
+	for _, name := range []string{"activities_7332_0.json", "activities_7332_1.json"} {
+		var p struct{ Values []map[string]any }
+		data, err := os.ReadFile(filepath.Join("..", "bitbucket", "testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &p); err != nil {
+			t.Fatal(err)
+		}
+		fb.activities = append(fb.activities, p.Values...)
+	}
+	const repo = "/rest/api/1.0/projects/proj/repos/widget/pull-requests"
+	fb.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"errors":[{"message":"Authentication failed."}]}`))
+			return
+		}
+		switch r.URL.Path {
+		case repo:
+			if fb.noPR || r.URL.Query().Get("at") != "refs/heads/feature/example" {
+				w.Write([]byte(`{"values":[],"isLastPage":true}`))
+				return
+			}
+			http.ServeFile(w, r, filepath.Join("..", "bitbucket", "testdata", "find_7332.json"))
+		case repo + "/7332":
+			http.ServeFile(w, r, filepath.Join("..", "bitbucket", "testdata", "pr_7332.json"))
+		case repo + "/7332/comments":
+			var nc map[string]any
+			json.NewDecoder(r.Body).Decode(&nc)
+			fb.posts = append(fb.posts, nc)
+			c := map[string]any{"id": float64(990000 + len(fb.posts)), "version": 0.0, "text": nc["text"],
+				"createdDate": 4102444800000.0, "author": map[string]any{"name": "me"}, "comments": []any{}}
+			if parent, ok := nc["parent"].(map[string]any); ok {
+				p := fb.comment(int(parent["id"].(float64)))
+				p["comments"] = append(p["comments"].([]any), c)
+			} else {
+				fb.activities = append(fb.activities, map[string]any{"action": "COMMENTED", "commentAction": "ADDED", "comment": c})
+			}
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(c)
+		case repo + "/7332/activities":
+			start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+			end := min(start+100, len(fb.activities))
+			json.NewEncoder(w).Encode(map[string]any{
+				"values": fb.activities[start:end], "isLastPage": end == len(fb.activities), "nextPageStart": end,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fb.srv.Close)
+	f.bitbucketURL, f.bitbucketToken = fb.srv.URL, "secret"
+	f.git("checkout", "-qb", "feature/example")
+	return fb
+}
+
+// comment finds the root comment with id, or the reply with id under it.
+func (fb *fakeBitbucket) comment(id int) map[string]any {
+	var find func(c map[string]any) map[string]any
+	find = func(c map[string]any) map[string]any {
+		if int(c["id"].(float64)) == id {
+			return c
+		}
+		for _, r := range c["comments"].([]any) {
+			if hit := find(r.(map[string]any)); hit != nil {
+				return hit
+			}
+		}
+		return nil
+	}
+	for _, a := range fb.activities {
+		if c, ok := a["comment"].(map[string]any); ok {
+			if hit := find(c); hit != nil {
+				return hit
+			}
+		}
+	}
+	return nil
+}
+
+func (fb *fakeBitbucket) removeRoot(id int) {
+	for i, a := range fb.activities {
+		if c, ok := a["comment"].(map[string]any); ok && int(c["id"].(float64)) == id {
+			fb.activities = append(fb.activities[:i], fb.activities[i+1:]...)
+			return
+		}
+	}
+}
+
+func (f *fixture) remoteSync() map[string]any {
+	f.t.Helper()
+	return f.obj(nil, "sync")["remote"].(map[string]any)
+}
+
+func TestSyncImportsPullRequest(t *testing.T) {
+	f := newFixture(t, testRemote)
+	newFakeBitbucket(t, f)
+	out := f.obj(nil, "sync")
+	eq(t, out["review"], "pr-7332")
+	remote := out["remote"].(map[string]any)
+	eq(t, remote["renamed"], "pr-7332")
+	pr := remote["pr"].(map[string]any)
+	eq(t, []any{pr["id"], pr["title"], pr["state"], pr["from"], pr["to"]},
+		[]any{7332, "Example change", "OPEN", "feature/example", "main"})
+	eq(t, []any{len(remote["added"].([]any)), remote["unchanged"]}, []any{51, 0})
+
+	// The branch now resolves to its PR review.
+	eq(t, f.obj(nil, "status")["review"], "pr-7332")
+	threads := f.list("--all")
+	eq(t, len(threads), 51)
+	counts := map[string]int{}
+	for _, th := range threads {
+		eq(t, th["origin"], "remote")
+		counts[th["status"].(string)]++
+		if th["unread"] == true {
+			counts["unread"]++
+		}
+		if a, ok := th["anchor"].(map[string]any); ok {
+			counts[a["side"].(string)]++
+		}
+		if th["remote"].(map[string]any)["outdated"] == true {
+			counts["outdated"]++
+		}
+	}
+	eq(t, counts, map[string]int{"open": 49, "resolved": 2, "unread": 51, "new": 16, "old": 2, "outdated": 14})
+
+	th := f.obj(nil, "show", "bb609754")
+	eq(t, th["anchor"], map[string]any{"path": "src/file6.kt", "side": "old", "start": 145, "end": 145,
+		"snippet": nil, "sha": "2e89885d02b44a405be29fa61b998a61bc72f5d9"})
+	msgs := th["messages"].([]any)
+	eq(t, len(msgs), 2)
+	eq(t, msgs[1].(map[string]any)["id"], "bb610852")
+	contains(t, msgs[0].(map[string]any)["author"].(string), "remote:user")
+
+	again := f.remoteSync()
+	eq(t, []any{again["added"], again["updated"], again["removed"], again["unchanged"], again["renamed"]},
+		[]any{[]any{}, []any{}, []any{}, 51, nil})
+}
+
+func TestSyncMergesChangesWithPrivateDiscussion(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	f.ok(nil, "sync")
+	f.ok(nil, "read", "bb609754")
+	f.ok(in("Do we agree with this?"), "reply", "bb609754", "--as", "dev")
+	f.ok(in("Mostly."), "reply", "bb609754", "--as", "agent")
+
+	// On Bitbucket: an edit, a new nested reply, a resolution and a deletion.
+	root := fb.comment(609754)
+	root["text"], root["version"] = "Edited root.", 1.0
+	reply := fb.comment(610852)
+	reply["comments"] = []any{map[string]any{
+		"id": 999001.0, "version": 0.0, "text": "Late reply.", "createdDate": 4102444800000.0,
+		"author": map[string]any{"name": "user9"}, "comments": []any{},
+	}}
+	root["threadResolved"] = true
+	fb.removeRoot(620109)
+
+	remote := f.remoteSync()
+	eq(t, []any{remote["added"], remote["updated"], remote["removed"]},
+		[]any{[]any{}, []any{"bb609754"}, []any{"bb620109"}})
+	if code, _, _ := f.run(nil, "show", "bb620109"); code == 0 {
+		t.Fatal("a thread whose comment was deleted, with no private messages, should be gone")
+	}
+
+	th := f.obj(nil, "show", "bb609754")
+	var bodies []any
+	for _, m := range th["messages"].([]any) {
+		bodies = append(bodies, m.(map[string]any)["body"])
+	}
+	eq(t, bodies[0], "Edited root.")
+	eq(t, bodies[2:], []any{"Do we agree with this?", "Mostly.", "Late reply."})
+	eq(t, th["status"], "resolved")
+	eq(t, th["remote"].(map[string]any)["version"], 1)
+	for _, row := range f.list("--all") {
+		if row["id"] == "bb609754" {
+			eq(t, row["unread"], true)
+		}
+	}
+}
+
+func TestSyncKeepsPrivateMessagesOfDeletedComments(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	f.ok(nil, "sync")
+	f.ok(in("note to self"), "reply", "bb609754", "--as", "dev")
+	fb.removeRoot(609754)
+	eq(t, f.remoteSync()["removed"], []any{"bb609754"})
+	th := f.obj(nil, "show", "bb609754")
+	eq(t, []any{th["status"], th["remote"], len(th["messages"].([]any))}, []any{"orphaned", nil, 1})
+}
+
+func TestSyncAttachesRepliesToPostedLocalThread(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	f.ok(nil, "sync")
+	id := f.newThread("! Please fix the loop")
+	// As posting will record it: the send's comment id and the thread's link.
+	path := filepath.Join(f.obj(nil, "status")["path"].(string), "threads", id+".json")
+	var th map[string]any
+	data, _ := os.ReadFile(path)
+	json.Unmarshal(data, &th)
+	th["messages"].([]any)[0].(map[string]any)["send"] = map[string]any{"state": "posted", "remote_id": 620109.0, "error": nil}
+	th["remote"] = map[string]any{"comment_id": 620109.0, "version": 0.0, "state": "open"}
+	data, _ = json.Marshal(th)
+	os.WriteFile(path, data, 0o644)
+	fb.removeRoot(620109)
+	fb.activities = append(fb.activities, map[string]any{
+		"action": "COMMENTED", "commentAction": "ADDED",
+		"comment": map[string]any{
+			"id": 620109.0, "version": 0.0, "text": "Please fix the loop", "createdDate": 4102444800000.0,
+			"author": map[string]any{"name": "me"},
+			"comments": []any{map[string]any{
+				"id": 620110.0, "version": 0.0, "text": "Done.", "createdDate": 4102444900000.0,
+				"author": map[string]any{"name": "author"}, "comments": []any{},
+			}},
+		},
+	})
+
+	remote := f.remoteSync()
+	eq(t, remote["updated"], []any{id})
+	eq(t, len(f.list("--all")), 51)
+	msgs := f.obj(nil, "show", id)["messages"].([]any)
+	eq(t, len(msgs), 2)
+	eq(t, []any{msgs[1].(map[string]any)["author"], msgs[1].(map[string]any)["body"]}, []any{"remote:author", "Done."})
+}
+
+func TestSyncWithoutPullRequestOrServer(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	fb.noPR = true
+	out := f.obj(nil, "sync")
+	eq(t, []any{out["review"], out["remote"].(map[string]any)["pr"]}, []any{"branch-feature%2Fexample", nil})
+	contains(t, f.ok(nil, "sync"), "remote: no pull request from this branch")
+
+	f.bitbucketURL = ""
+	contains(t, f.obj(nil, "sync")["remote"].(map[string]any)["skipped"].(string), "revai.bitbucketUrl")
+	f.git("config", "revai.bitbucketUrl", fb.srv.URL)
+	eq(t, f.obj(nil, "sync")["remote"].(map[string]any)["skipped"], nil)
+
+	eq(t, f.obj(nil, "sync", "--local")["remote"], nil)
+	f.bitbucketToken = ""
+	contains(t, f.fails(nil, "sync"), "BITBUCKET_READ_TOKEN")
+	f.bitbucketToken = "wrong"
+	contains(t, f.fails(nil, "sync"), "Authentication failed.")
+}
+
+func TestPRReviewByNumber(t *testing.T) {
+	f := newFixture(t, testRemote)
+	newFakeBitbucket(t, f)
+	f.git("checkout", "-q", "feature/x")
+	out := f.obj(nil, "sync", "--review", "7332")
+	eq(t, []any{out["review"], len(out["remote"].(map[string]any)["added"].([]any))}, []any{"pr-7332", 51})
+	eq(t, f.obj(nil, "status")["review"], "branch-feature%2Fx")
+	f.git("checkout", "-q", "feature/example")
+	eq(t, f.obj(nil, "status")["review"], "pr-7332")
+}
+
+func TestPostPublishesSends(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	f.ok(nil, "sync")
+	f.ok(in("! Agreed, fixing."), "reply", "bb609754", "--as", "dev")
+	general := f.ok(in("! A general note."), "new")
+	f.write("a.txt", "one\n")
+	f.git("add", "a.txt")
+	f.git("commit", "-qm", "a")
+	inline := f.ok(in("! On a line."), "new", "--path", "a.txt", "--lines", "1")
+
+	dry := f.obj(nil, "post", "--dry-run")["sends"].([]any)
+	eq(t, len(dry), 3)
+	eq(t, len(fb.posts), 0)
+
+	code, out, _ := f.run(nil, "post", "--json")
+	eq(t, code, 1)
+	var res struct{ Sends []map[string]any }
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatal(err)
+	}
+	byThread := map[string]map[string]any{}
+	for _, s := range res.Sends {
+		byThread[s["thread"].(string)] = s
+	}
+	eq(t, []any{byThread["bb609754"]["action"], byThread["bb609754"]["state"]}, []any{"reply", "posted"})
+	eq(t, []any{byThread[strings.TrimSpace(general)]["action"], byThread[strings.TrimSpace(general)]["state"]}, []any{"general", "posted"})
+	// The fake PR's latest commit is not in the local repository.
+	eq(t, []any{byThread[strings.TrimSpace(inline)]["action"], byThread[strings.TrimSpace(inline)]["state"]}, []any{"inline", "failed"})
+	eq(t, len(fb.posts), 2)
+	eq(t, fb.posts[0]["parent"], map[string]any{"id": 609754.0})
+
+	th := f.obj(nil, "show", strings.TrimSpace(general))
+	eq(t, th["remote"].(map[string]any)["comment_id"], 990002)
+
+	again := f.remoteSync()
+	eq(t, []any{again["added"], again["removed"]}, []any{[]any{}, []any{}})
+	eq(t, len(f.obj(nil, "show", strings.TrimSpace(general))["messages"].([]any)), 1)
+	eq(t, len(f.obj(nil, "show", "bb609754")["messages"].([]any)), 3)
+}
