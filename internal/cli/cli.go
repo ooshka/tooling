@@ -2,10 +2,12 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -113,6 +115,7 @@ func commands() []command {
 		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
+		{"clear", "delete the review and all its threads; asks unless --yes", []flagSpec{{name: "yes"}}, cmdClear, true},
 		{"post", "post queued and failed sends to Bitbucket", []flagSpec{{name: "dry-run"}}, cmdPost, true},
 	}
 }
@@ -654,6 +657,38 @@ func setStatus(c *ctx, status string) error {
 		return err
 	}
 	return c.emit(summarize(t, nil), t.ID+" "+status)
+}
+
+func cmdClear(c *ctx) error {
+	if len(c.args.positional) != 0 {
+		return usageError{"clear takes no arguments"}
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(r.Path); errors.Is(err, fs.ErrNotExist) {
+		return errorf("no review %s", r.Key)
+	}
+	if running, err := agent.Running(r); err != nil {
+		return err
+	} else if running {
+		return errorf("the agent is running; revai agent cancel first")
+	}
+	if !c.args.has("yes") {
+		if !c.env.StdinTTY {
+			return errorf("pass --yes to clear without a terminal")
+		}
+		fmt.Fprintf(c.env.Stderr, "Delete review %s and all its threads? [y/N] ", r.Key)
+		line, _ := bufio.NewReader(c.env.Stdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+			return errorf("not cleared")
+		}
+	}
+	if err := r.Remove(); err != nil {
+		return err
+	}
+	return c.emit(map[string]any{"cleared": r.Key}, "cleared "+r.Key)
 }
 
 func cmdContext(c *ctx) error {

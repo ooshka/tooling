@@ -147,6 +147,7 @@ revai sync [--local]                           re-place local threads and pull t
 revai post [--dry-run]                         post queued and failed sends
 revai context [--set]                          the agent's brief (stdin with --set)
 revai agent review|reply|cancel|reset          run, stop or reset the review agent
+revai clear [--yes]                            delete the review; asks unless --yes
 ```
 
 Exit codes: 0 on success, 1 when a command fails, 2 on a usage error.

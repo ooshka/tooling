@@ -188,6 +188,11 @@ func (r Review) Ensure() error {
 	return WriteJSON(r.MetaPath(), Meta{Branch: r.Branch})
 }
 
+// Remove deletes the review: its threads, context, metadata and agent state.
+func (r Review) Remove() error {
+	return os.RemoveAll(r.Path)
+}
+
 // Delete removes a thread.
 func (r Review) Delete(id string) error {
 	p, err := r.ThreadPath(id)

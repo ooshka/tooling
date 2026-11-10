@@ -252,3 +252,15 @@ func Cancel(r store.Review) (*State, error) {
 	}
 	return cur, syscall.Kill(cur.PID, syscall.SIGTERM)
 }
+
+// Running reports whether an agent run holds the review's run lock.
+func Running(r store.Review) (bool, error) {
+	lock, err := tryRunLock(r)
+	if err != nil {
+		return false, err
+	}
+	if lock == nil {
+		return true, nil
+	}
+	return false, lock.Close()
+}
