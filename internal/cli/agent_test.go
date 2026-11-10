@@ -115,7 +115,8 @@ func TestAgentStartsSessionWithBrief(t *testing.T) {
 	eq(t, []any{res[0]["session"], res[0]["new_session"], res[0]["cost"], res[0]["total_cost"], res[0]["mode"]},
 		[]any{"s1", true, 0.25, 0.25, "explore"})
 	text := readLog(t, log)
-	contains(t, text, "-p\n--output-format\njson\n")
+	contains(t, text, "-p\n--output-format\njson\n--effort\nlow\n")
+	contains(t, text, "--tools\nBash,Read,Grep,Glob\n--strict-mcp-config\n--disable-slash-commands\n--setting-sources\n\n")
 	contains(t, text, "Bash(revai:*)")
 	contains(t, text, "Bash(revai post:*)")
 	contains(t, text, "no change under review")

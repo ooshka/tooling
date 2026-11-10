@@ -31,10 +31,11 @@ type Env struct {
 	Agent bool
 	// Review is the default review key when --review is not given.
 	Review string
-	// Claude and Model configure the agent process; Environ is its base
-	// environment.
+	// Claude, Model and Effort configure the agent process; Environ is its
+	// base environment.
 	Claude  string
 	Model   string
+	Effort  string
 	Environ []string
 	// BitbucketURL overrides the repository's revai.bitbucketUrl git config;
 	// BitbucketToken is the HTTP access token.
@@ -53,7 +54,7 @@ func OSEnv() Env {
 		Cwd: cwd, DataHome: os.Getenv("XDG_DATA_HOME"),
 		Agent:  os.Getenv(agent.EnvAgent) != "",
 		Review: os.Getenv(agent.EnvReview),
-		Claude: os.Getenv("REVAI_CLAUDE"), Model: os.Getenv("REVAI_AGENT_MODEL"),
+		Claude: os.Getenv("REVAI_CLAUDE"), Model: os.Getenv("REVAI_AGENT_MODEL"), Effort: os.Getenv("REVAI_AGENT_EFFORT"),
 		Environ:        os.Environ(),
 		BitbucketURL:   os.Getenv("BITBUCKET_URL"),
 		BitbucketToken: os.Getenv("BITBUCKET_READ_TOKEN"),
@@ -716,7 +717,7 @@ func cmdAgent(c *ctx) error {
 	if model == "" {
 		model = c.env.Model
 	}
-	out, err := agent.Run(r, agent.Request(what), agent.Options{Claude: c.env.Claude, Model: model, Environ: c.env.Environ})
+	out, err := agent.Run(r, agent.Request(what), agent.Options{Claude: c.env.Claude, Model: model, Effort: c.env.Effort, Environ: c.env.Environ})
 	if err != nil {
 		return err
 	}

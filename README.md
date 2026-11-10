@@ -220,7 +220,10 @@ Sync runs only on request, never on a schedule.
 - The agent never replies to remote messages on its own; it joins a remote
   thread only when the developer writes a private message there.
 - `claude` can be overridden with `$REVAI_CLAUDE`. The agent uses the default
-  model unless `$REVAI_AGENT_MODEL` or `revai agent --model` names one.
+  model unless `$REVAI_AGENT_MODEL` or `revai agent --model` names one, at
+  `low` effort unless `$REVAI_AGENT_EFFORT` names another level.
+- The agent runs without the developer's Claude Code settings, MCP servers,
+  skills or plugins, and with only the Bash, Read, Grep and Glob tools.
 
 ## Neovim client
 

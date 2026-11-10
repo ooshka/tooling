@@ -36,6 +36,16 @@ var AllowedTools = []string{
 	"Bash(git ls-files:*)", "Bash(git blame:*)", "Bash(git rev-list:*)",
 }
 
+// isolation keeps the developer's own Claude Code setup (settings, MCP
+// servers, skills, plugins, extra built-in tools) out of the agent's context,
+// which every request of the session pays for again.
+var isolation = []string{
+	"--tools", "Bash,Read,Grep,Glob",
+	"--strict-mcp-config",
+	"--disable-slash-commands",
+	"--setting-sources", "",
+}
+
 // DisallowedTools backs up the CLI's own refusal of developer-only commands.
 var DisallowedTools = []string{
 	"Bash(revai agent:*)", "Bash(revai post:*)", "Bash(revai resolve:*)", "Bash(revai reopen:*)",
@@ -51,6 +61,7 @@ const (
 type Options struct {
 	Claude  string // command to run; "claude" when empty
 	Model   string
+	Effort  string   // reasoning effort; "low" when empty
 	Environ []string // base environment for the agent process
 	// Signals delivered to revai while the agent runs, passed on to it.
 	Signals <-chan os.Signal
@@ -152,7 +163,12 @@ func invoke(r store.Review, session *store.Session, prompt string, opts Options)
 	if claude == "" {
 		claude = "claude"
 	}
-	args := []string{"-p", "--output-format", "json"}
+	effort := opts.Effort
+	if effort == "" {
+		effort = "low"
+	}
+	args := []string{"-p", "--output-format", "json", "--effort", effort}
+	args = append(args, isolation...)
 	if opts.Model != "" {
 		args = append(args, "--model", opts.Model)
 	}
