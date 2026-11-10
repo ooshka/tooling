@@ -14,6 +14,7 @@ import (
 	"revai/internal/agent"
 	"revai/internal/gitx"
 	"revai/internal/model"
+	"revai/internal/reanchor"
 	"revai/internal/store"
 )
 
@@ -98,6 +99,7 @@ func commands() []command {
 		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }, true},
 		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }, true},
 		{"read", "mark THREAD read", nil, cmdRead, true},
+		{"sync", "re-place local threads in the working tree", nil, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
 		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
 			{name: "model", value: true},
@@ -735,4 +737,28 @@ func cmdRead(c *ctx) error {
 		return err
 	}
 	return c.emit(summarize(t, nil), t.ID+" read")
+}
+
+func cmdSync(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	rep, err := reanchor.Local(r)
+	if err != nil {
+		return err
+	}
+	var text []string
+	for _, m := range rep.Moved {
+		text = append(text, fmt.Sprintf("moved     %s  %s -> %s (%s)", m.ID, m.From, m.To, m.How))
+	}
+	for _, id := range rep.Restored {
+		text = append(text, fmt.Sprintf("restored  %s", id))
+	}
+	for _, o := range rep.Orphaned {
+		text = append(text, fmt.Sprintf("orphaned  %s  %s", o.ID, o.At))
+	}
+	text = append(text, fmt.Sprintf("%d moved, %d restored, %d orphaned, %d unchanged",
+		len(rep.Moved), len(rep.Restored), len(rep.Orphaned), rep.Unchanged))
+	return c.emit(map[string]any{"local": rep}, strings.Join(text, "\n"))
 }

@@ -117,7 +117,7 @@ revai new --path P --lines A-B [--side old] [--as agent] < body
 revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a send
 revai resolve THREAD | reopen THREAD           local status
 revai read THREAD                              mark seen (replying as dev does too)
-revai sync                                     pull remote, re-anchor local threads
+revai sync                                     re-anchor local threads (and pull remote)
 revai post [MESSAGE | --queued] [--dry-run]    send queued messages
 revai context [--set]                          the agent's brief (stdin with --set)
 revai agent review|reply|cancel|reset          run, stop or reset the review agent
@@ -137,10 +137,16 @@ developer writes a private message there asking it to.
 
 - **Remote threads** use Bitbucket's anchor (`path`, `line`, `lineType`,
   `fileType`) as given; Bitbucket tracks outdated comments itself.
-- **Local threads** store `snippet` and `sha`. `sync` re-anchors them: when the
-  snippet matches exactly once, move there; otherwise map the line through
-  `git diff <sha> HEAD`. A thread that still cannot be placed is marked
-  `orphaned`, with the agent as an optional fallback to place it.
+- **Local threads** on the new side store `snippet` and `sha`. `sync`
+  re-places them in the working tree: follow a rename of the file since
+  `sha`; when the snippet (whitespace-insensitive) matches exactly once, move
+  there; otherwise map the range through `git diff -U0 <sha>`, keeping the
+  lines that survived, and use that to choose among several snippet matches.
+  A placed thread gets a fresh snippet and sha.
+- An open thread that cannot be placed becomes `orphaned`; an orphaned
+  thread that can be placed again reopens. Resolved threads move but keep
+  their status. Old-side and general threads are left alone.
+- The agent may later serve as a fallback to place orphaned threads.
 
 Sync is only ever run on request, never on a schedule.
 
