@@ -1,0 +1,555 @@
+// Package cli implements the revai command line.
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"revai/internal/gitx"
+	"revai/internal/model"
+	"revai/internal/store"
+)
+
+// Env is everything a command reads from or writes to its surroundings.
+type Env struct {
+	Stdin    io.Reader
+	StdinTTY bool
+	Stdout   io.Writer
+	Stderr   io.Writer
+	Cwd      string
+	DataHome string
+}
+
+func OSEnv() Env {
+	cwd, _ := os.Getwd()
+	tty := false
+	if fi, err := os.Stdin.Stat(); err == nil {
+		tty = fi.Mode()&os.ModeCharDevice != 0
+	}
+	return Env{
+		Stdin: os.Stdin, StdinTTY: tty, Stdout: os.Stdout, Stderr: os.Stderr,
+		Cwd: cwd, DataHome: os.Getenv("XDG_DATA_HOME"),
+	}
+}
+
+type cliError struct{ msg string }
+
+func (e cliError) Error() string { return e.msg }
+
+func errorf(format string, a ...any) error { return cliError{fmt.Sprintf(format, a...)} }
+
+type command struct {
+	name  string
+	help  string
+	flags []flagSpec
+	run   func(*ctx) error
+}
+
+type ctx struct {
+	env  Env
+	args parsed
+	json bool
+}
+
+var common = []flagSpec{{name: "json"}, {name: "review", value: true}}
+
+func commands() []command {
+	return []command{
+		{"status", "current review and counts", nil, cmdStatus},
+		{"list", "list threads", []flagSpec{
+			{name: "waiting-on", value: true, choices: model.LocalAuthors},
+			{name: "path", value: true},
+			{name: "origin", value: true, choices: model.Origins},
+			{name: "all"},
+		}, cmdList},
+		{"show", "show THREAD or --all", []flagSpec{{name: "all"}}, cmdShow},
+		{"new", "start a thread; body on stdin", []flagSpec{
+			{name: "path", value: true},
+			{name: "lines", value: true},
+			{name: "side", value: true, choices: []string{"new", "old"}},
+			{name: "as", value: true, choices: model.LocalAuthors},
+		}, cmdNew},
+		{"reply", "reply THREAD --as dev|agent; body on stdin", []flagSpec{
+			{name: "as", value: true, choices: model.LocalAuthors},
+		}, cmdReply},
+		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }},
+		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }},
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "usage: revai <command> [options] [--json] [--review KEY]")
+	fmt.Fprintln(w)
+	for _, c := range commands() {
+		fmt.Fprintf(w, "  %-8s %s\n", c.name, c.help)
+	}
+}
+
+// Main runs one revai invocation and returns its exit code: 0 on success, 1
+// on a failed command, 2 on a usage error.
+func Main(argv []string, env Env) int {
+	if len(argv) == 0 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+		usage(env.Stdout)
+		if len(argv) == 0 {
+			return 2
+		}
+		return 0
+	}
+	var cmd *command
+	for _, c := range commands() {
+		if c.name == argv[0] {
+			cmd = &c
+			break
+		}
+	}
+	if cmd == nil {
+		fmt.Fprintf(env.Stderr, "revai: unknown command %q\n", argv[0])
+		usage(env.Stderr)
+		return 2
+	}
+	args, err := parseArgs(argv[1:], append(append([]flagSpec{}, common...), cmd.flags...))
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "revai %s: %v\n", cmd.name, err)
+		return 2
+	}
+	c := &ctx{env: env, args: args, json: args.has("json")}
+	if err := cmd.run(c); err != nil {
+		var ue usageError
+		code := 1
+		if errors.As(err, &ue) {
+			code = 2
+		}
+		if c.json {
+			data, _ := json.Marshal(map[string]string{"error": err.Error()})
+			fmt.Fprintln(env.Stderr, string(data))
+		} else {
+			fmt.Fprintf(env.Stderr, "revai: %v\n", err)
+		}
+		return code
+	}
+	return 0
+}
+
+func (c *ctx) emit(data any, text string) error {
+	if c.json {
+		out, err := json.MarshalIndent(data, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(c.env.Stdout, string(out))
+		return err
+	}
+	if text != "" {
+		_, err := fmt.Fprintln(c.env.Stdout, text)
+		return err
+	}
+	return nil
+}
+
+func (c *ctx) review() (store.Review, error) {
+	return store.Resolve(c.env.Cwd, c.env.DataHome, c.args.get("review"))
+}
+
+func (c *ctx) body() (string, error) {
+	if c.env.StdinTTY {
+		return "", errorf("message body is read from stdin")
+	}
+	b, err := io.ReadAll(c.env.Stdin)
+	return string(b), err
+}
+
+func (c *ctx) onePositional(what string) (string, error) {
+	if len(c.args.positional) != 1 {
+		return "", usageError{"expected " + what}
+	}
+	return c.args.positional[0], nil
+}
+
+// Rendering
+
+type summary struct {
+	ID         string        `json:"id"`
+	Origin     string        `json:"origin"`
+	Status     string        `json:"status"`
+	Anchor     *model.Anchor `json:"anchor"`
+	Remote     *model.Remote `json:"remote"`
+	WaitingOn  *string       `json:"waiting_on"`
+	Messages   int           `json:"messages"`
+	Queued     int           `json:"queued"`
+	FirstLine  string        `json:"first_line"`
+	LastAuthor *string       `json:"last_author"`
+	UpdatedAt  *string       `json:"updated_at"`
+}
+
+func summarize(t model.Thread) summary {
+	s := summary{ID: t.ID, Origin: t.Origin, Status: t.Status, Anchor: t.Anchor, Remote: t.Remote,
+		Messages: len(t.Messages), Queued: t.Queued()}
+	if w := t.WaitingOn(); w != "" {
+		s.WaitingOn = &w
+	}
+	if len(t.Messages) > 0 {
+		first, last := t.Messages[0], t.Messages[len(t.Messages)-1]
+		s.FirstLine, _, _ = strings.Cut(first.Body, "\n")
+		s.LastAuthor, s.UpdatedAt = &last.Author, &last.CreatedAt
+	}
+	return s
+}
+
+func location(t model.Thread) string {
+	a := t.Anchor
+	if a == nil {
+		return "(general)"
+	}
+	lines := strconv.Itoa(a.Start)
+	if a.End != a.Start {
+		lines = fmt.Sprintf("%d-%d", a.Start, a.End)
+	}
+	side := ""
+	if a.Side == "old" {
+		side = " (old)"
+	}
+	return a.Path + ":" + lines + side
+}
+
+func stateLabel(t model.Thread) string {
+	parts := []string{t.Status}
+	if w := t.WaitingOn(); w != "" {
+		parts = append(parts, "waiting on "+w)
+	}
+	if q := t.Queued(); q > 0 {
+		parts = append(parts, fmt.Sprintf("%d queued", q))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func renderThread(t model.Thread) string {
+	lines := []string{fmt.Sprintf("thread %s [%s] %s — %s", t.ID, t.Origin, location(t), stateLabel(t))}
+	for _, m := range t.Messages {
+		visibility := "private"
+		if m.IsRemote() {
+			visibility = "public"
+		}
+		tag := m.Kind
+		if m.Send != nil {
+			tag = "send:" + m.Send.State
+			if m.Send.RemoteID != nil {
+				tag += fmt.Sprintf(" #%d", *m.Send.RemoteID)
+			}
+			if m.Send.Error != nil {
+				tag += fmt.Sprintf(" (%s)", *m.Send.Error)
+			}
+		}
+		lines = append(lines, "", fmt.Sprintf("  %s · %s · %s · %s · %s", m.Author, m.CreatedAt, tag, visibility, m.ID))
+		for _, l := range strings.Split(m.Body, "\n") {
+			lines = append(lines, strings.TrimRight("    "+l, " "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Commands
+
+func cmdStatus(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	meta, err := r.Meta()
+	if err != nil {
+		return err
+	}
+	threads, err := r.Threads()
+	if err != nil {
+		return err
+	}
+	counts := map[string]int{"threads": len(threads), "open": 0, "resolved": 0, "orphaned": 0,
+		"waiting_on_agent": 0, "waiting_on_dev": 0, "queued": 0}
+	for _, t := range threads {
+		counts[t.Status]++
+		if w := t.WaitingOn(); w != "" {
+			counts["waiting_on_"+w]++
+		}
+		counts["queued"] += t.Queued()
+	}
+	data := map[string]any{
+		"review": r.Key, "path": r.Path, "exists": r.Exists(),
+		"base": meta.Base, "head": meta.Head, "pr_id": meta.PRID, "session": meta.Session,
+		"counts": counts,
+	}
+	session := "-"
+	if id, ok := meta.Session["id"].(string); ok && id != "" {
+		session = id
+		if cost, ok := meta.Session["cost"]; ok && cost != nil {
+			session += fmt.Sprintf(" (cost %v)", cost)
+		}
+	}
+	text := strings.Join([]string{
+		fmt.Sprintf("review   %s (%s)", store.DescribeReviewKey(r.Key), r.Key),
+		"store    " + r.Path,
+		fmt.Sprintf("threads  %d (%d open, %d resolved, %d orphaned)",
+			counts["threads"], counts["open"], counts["resolved"], counts["orphaned"]),
+		fmt.Sprintf("waiting  %d on agent, %d on dev", counts["waiting_on_agent"], counts["waiting_on_dev"]),
+		fmt.Sprintf("queued   %d", counts["queued"]),
+		"session  " + session,
+	}, "\n")
+	return c.emit(data, text)
+}
+
+func cmdList(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	threads, err := r.Threads()
+	if err != nil {
+		return err
+	}
+	path := ""
+	if c.args.has("path") {
+		if path, err = normalizePath(c.env.Cwd, r.RepoRoot, c.args.get("path")); err != nil {
+			return err
+		}
+	}
+	rows := []summary{}
+	var text []string
+	for _, t := range threads {
+		switch {
+		case !c.args.has("all") && t.Status == "resolved":
+		case c.args.has("waiting-on") && t.WaitingOn() != c.args.get("waiting-on"):
+		case c.args.has("origin") && t.Origin != c.args.get("origin"):
+		case path != "" && (t.Anchor == nil || t.Anchor.Path != path):
+		default:
+			s := summarize(t)
+			rows = append(rows, s)
+			text = append(text, fmt.Sprintf("%s  %-6s %s  [%s]  %s", t.ID, t.Origin, location(t), stateLabel(t), s.FirstLine))
+		}
+	}
+	return c.emit(rows, strings.Join(text, "\n"))
+}
+
+func cmdShow(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	var threads []model.Thread
+	switch {
+	case c.args.has("all"):
+		if threads, err = r.Threads(); err != nil {
+			return err
+		}
+	case len(c.args.positional) == 1:
+		t, err := r.Load(c.args.positional[0])
+		if err != nil {
+			return err
+		}
+		threads = []model.Thread{t}
+	default:
+		return errorf("show needs a THREAD or --all")
+	}
+	rendered := make([]string, len(threads))
+	for i, t := range threads {
+		rendered[i] = renderThread(t)
+	}
+	var data any = threads
+	if !c.args.has("all") {
+		data = threads[0]
+	}
+	return c.emit(data, strings.Join(rendered, "\n\n"))
+}
+
+func parseLines(spec string) (int, int, error) {
+	a, b, ranged := strings.Cut(spec, "-")
+	start, err1 := strconv.Atoi(a)
+	end := start
+	var err2 error
+	if ranged {
+		end, err2 = strconv.Atoi(b)
+	}
+	if err1 != nil || err2 != nil {
+		return 0, 0, errorf("invalid --lines %q: expected A or A-B", spec)
+	}
+	if start < 1 || end < start {
+		return 0, 0, errorf("invalid --lines %q", spec)
+	}
+	return start, end, nil
+}
+
+// normalizePath turns a path given relative to cwd, or to the repository,
+// into a repository-relative path.
+func normalizePath(cwd, root, path string) (string, error) {
+	candidate := path
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(cwd, path)
+	}
+	if real, err := filepath.EvalSymlinks(candidate); err == nil {
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return "", err
+		}
+		if rel, err := filepath.Rel(realRoot, real); err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel), nil
+		}
+	}
+	return filepath.ToSlash(filepath.Clean(path)), nil
+}
+
+func snippetFor(r store.Review, path, side string, start, end int) (*string, error) {
+	var content string
+	if side == "new" {
+		data, err := os.ReadFile(filepath.Join(r.RepoRoot, path))
+		if err != nil {
+			return nil, errorf("no such file: %s", path)
+		}
+		content = string(data)
+	} else {
+		meta, err := r.Meta()
+		if err != nil || meta.Base == nil {
+			return nil, err
+		}
+		content, err = gitx.Git(r.RepoRoot, "show", *meta.Base+":"+path)
+		if err != nil {
+			return nil, nil
+		}
+	}
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	if content == "" {
+		lines = nil
+	}
+	if end > len(lines) {
+		return nil, errorf("%s has %d lines; --lines ends at %d", path, len(lines), end)
+	}
+	s := strings.Join(lines[start-1:end], "\n")
+	return &s, nil
+}
+
+func cmdNew(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	body, err := c.body()
+	if err != nil {
+		return err
+	}
+	as := c.args.get("as")
+	if as == "" {
+		as = "dev"
+	}
+	msg, err := model.MakeMessage(as, body, nil)
+	if err != nil {
+		return err
+	}
+	var anchor *model.Anchor
+	switch {
+	case c.args.has("path"):
+		if !c.args.has("lines") {
+			return errorf("--path needs --lines")
+		}
+		start, end, err := parseLines(c.args.get("lines"))
+		if err != nil {
+			return err
+		}
+		path, err := normalizePath(c.env.Cwd, r.RepoRoot, c.args.get("path"))
+		if err != nil {
+			return err
+		}
+		side := c.args.get("side")
+		if side == "" {
+			side = "new"
+		}
+		snippet, err := snippetFor(r, path, side, start, end)
+		if err != nil {
+			return err
+		}
+		anchor = &model.Anchor{Path: path, Side: side, Start: start, End: end,
+			Snippet: snippet, SHA: gitx.HeadSHA(r.RepoRoot)}
+	case c.args.has("lines"):
+		return errorf("--lines needs --path")
+	}
+	if err := r.Ensure(); err != nil {
+		return err
+	}
+	existing, err := r.Threads()
+	if err != nil {
+		return err
+	}
+	taken := map[string]bool{}
+	for _, t := range existing {
+		taken[t.ID] = true
+	}
+	id := model.NewID(3)
+	for taken[id] {
+		id = model.NewID(3)
+	}
+	t := model.Thread{ID: id, Origin: as, Anchor: anchor, Status: "open", Messages: []model.Message{msg}}
+	if err := r.Save(t); err != nil {
+		return err
+	}
+	return c.emit(t, t.ID)
+}
+
+func cmdReply(c *ctx) error {
+	id, err := c.onePositional("THREAD")
+	if err != nil {
+		return err
+	}
+	as := c.args.get("as")
+	if as == "" {
+		return usageError{"--as is required"}
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	body, err := c.body()
+	if err != nil {
+		return err
+	}
+	var msg model.Message
+	_, err = r.Update(id, func(t *model.Thread) error {
+		var previous *model.Message
+		if n := len(t.Messages); n > 0 {
+			previous = &t.Messages[n-1]
+		}
+		m, err := model.MakeMessage(as, body, previous)
+		if err != nil {
+			return err
+		}
+		msg = m
+		t.Messages = append(t.Messages, m)
+		if t.Status == "resolved" && m.Kind == "comment" {
+			t.Status = "open"
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return c.emit(msg, msg.ID)
+}
+
+func setStatus(c *ctx, status string) error {
+	id, err := c.onePositional("THREAD")
+	if err != nil {
+		return err
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	t, err := r.Update(id, func(t *model.Thread) error {
+		t.Status = status
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return c.emit(summarize(t), t.ID+" "+status)
+}

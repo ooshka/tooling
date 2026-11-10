@@ -42,8 +42,8 @@ the agent that never leaves the machine.
           $XDG_DATA_HOME/revai   Bitbucket DC REST API
 ```
 
-- **revai** is a single Python package that uses only the standard library. It
-  is the only component that reads or writes review data.
+- **revai** is a single Go binary that uses only the standard library. It is
+  the only component that reads or writes review data.
 - **Neovim** is a view over `revai list` / `revai show`. Writing a comment adds
   a message through the CLI; there is no file editing.
 - **The background agent** is a headless `claude -p` session per review,
@@ -214,8 +214,8 @@ Each step ends with tests passing and the tool usable at that level.
    store, manual `revai sync`. Tests against recorded API responses.
 7. **Bitbucket post.** `revai post` with dry-run previews, the `revai-post`
    skill, failure handling. Confirm token scope first.
-8. **Housekeeping.** `revai gc`, branch-to-PR review renames, packaging for
-   installation with `pipx`.
+8. **Housekeeping.** `revai gc`, branch-to-PR review renames, release builds
+   and installation with `go install`.
 
 ## Open questions
 

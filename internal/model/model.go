@@ -1,0 +1,130 @@
+// Package model holds review threads, their messages and the rules that
+// derive state from them.
+package model
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"time"
+)
+
+var (
+	Origins      = []string{"dev", "agent", "remote"}
+	LocalAuthors = []string{"dev", "agent"}
+)
+
+type Anchor struct {
+	Path    string  `json:"path"`
+	Side    string  `json:"side"`
+	Start   int     `json:"start"`
+	End     int     `json:"end"`
+	Snippet *string `json:"snippet"`
+	SHA     *string `json:"sha"`
+}
+
+type Remote struct {
+	CommentID int    `json:"comment_id"`
+	Version   int    `json:"version"`
+	State     string `json:"state"`
+}
+
+type Send struct {
+	State    string  `json:"state"`
+	RemoteID *int    `json:"remote_id"`
+	Error    *string `json:"error"`
+}
+
+type Message struct {
+	ID        string `json:"id"`
+	Author    string `json:"author"`
+	Kind      string `json:"kind"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"created_at"`
+	Send      *Send  `json:"send"`
+}
+
+func (m Message) IsRemote() bool { return strings.HasPrefix(m.Author, "remote:") }
+
+type Thread struct {
+	ID       string    `json:"id"`
+	Origin   string    `json:"origin"`
+	Anchor   *Anchor   `json:"anchor"`
+	Status   string    `json:"status"`
+	Remote   *Remote   `json:"remote"`
+	Messages []Message `json:"messages"`
+}
+
+// WaitingOn reports who is expected to write next: "agent", "dev" or "".
+// A developer comment waits on the agent, an agent or remote message waits on
+// the developer, and a send waits on nobody.
+func (t Thread) WaitingOn() string {
+	if t.Status == "resolved" || len(t.Messages) == 0 {
+		return ""
+	}
+	last := t.Messages[len(t.Messages)-1]
+	switch {
+	case last.Kind == "send":
+		return ""
+	case last.Author == "dev":
+		return "agent"
+	default:
+		return "dev"
+	}
+}
+
+func (t Thread) Queued() int {
+	n := 0
+	for _, m := range t.Messages {
+		if m.Send != nil && m.Send.State == "queued" {
+			n++
+		}
+	}
+	return n
+}
+
+func NewID(nbytes int) string {
+	b := make([]byte, nbytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func Now() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+var ErrBody = errors.New("invalid message")
+
+type BodyError struct{ Msg string }
+
+func (e BodyError) Error() string { return e.Msg }
+
+// MakeMessage builds a message from typed text, turning `!` and `! <text>`
+// into sends. A bare `!` sends the body of the message immediately before it.
+func MakeMessage(author, text string, previous *Message) (Message, error) {
+	stripped := strings.TrimSpace(text)
+	if stripped == "" {
+		return Message{}, BodyError{"empty message"}
+	}
+	if stripped == "!" || strings.HasPrefix(stripped, "! ") {
+		if author != "dev" {
+			return Message{}, BodyError{"only the developer can create sends"}
+		}
+		var body string
+		if stripped == "!" {
+			if previous == nil {
+				return Message{}, BodyError{"a bare ! needs a message before it"}
+			}
+			body = previous.Body
+		} else {
+			body = strings.TrimSpace(stripped[2:])
+		}
+		return Message{ID: NewID(4), Author: author, Kind: "send", Body: body, CreatedAt: Now(),
+			Send: &Send{State: "queued"}}, nil
+	}
+	return Message{ID: NewID(4), Author: author, Kind: "comment",
+		Body: strings.TrimRight(text, "\n"), CreatedAt: Now()}, nil
+}
