@@ -277,11 +277,19 @@ func TestNewErrors(t *testing.T) {
 
 func TestNewSend(t *testing.T) {
 	f := newFixture(t, testRemote)
-	th := f.unposted(in("! Please rename this"), "new")
+	th := f.obj(in("! Please rename this"), "new")
 	m := th["messages"].([]any)[0].(map[string]any)
 	eq(t, m["kind"], "send")
 	eq(t, m["body"], "Please rename this")
 	send := m["send"].(map[string]any)
+	eq(t, []any{send["state"], send["remote_id"]}, []any{"queued", nil})
+	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["queued"], 1.0)
+}
+
+func TestNewSendNow(t *testing.T) {
+	f := newFixture(t, testRemote)
+	th := f.unposted(in("! Please rename this"), "new", "--now")
+	send := th["messages"].([]any)[0].(map[string]any)["send"].(map[string]any)
 	eq(t, []any{send["state"], send["remote_id"]}, []any{"failed", nil})
 	contains(t, send["error"].(string), "no pull request")
 }
@@ -308,14 +316,14 @@ func TestReplyOptionsBeforeThread(t *testing.T) {
 func TestReplyBareBangCopiesPrevious(t *testing.T) {
 	f, id := replyFixture(t)
 	f.ok(in("Polished text."), "reply", id, "--as", "agent")
-	m := f.unposted(in("!\n"), "reply", id, "--as", "dev")
+	m := f.obj(in("!\n"), "reply", id, "--as", "dev")
 	eq(t, []any{m["kind"], m["body"]}, []any{"send", "Polished text."})
-	eq(t, m["send"].(map[string]any)["state"], "failed")
+	eq(t, m["send"].(map[string]any)["state"], "queued")
 }
 
 func TestReplyBangWithText(t *testing.T) {
 	f, id := replyFixture(t)
-	m := f.unposted(in("! my words"), "reply", id, "--as", "dev")
+	m := f.obj(in("! my words"), "reply", id, "--as", "dev")
 	eq(t, []any{m["kind"], m["body"]}, []any{"send", "my words"})
 }
 
@@ -366,7 +374,7 @@ func newListFixture(t *testing.T) listFixture {
 	l.dev = f.newThread("dev q", "--path", "app.py", "--lines", "1")
 	l.agent = f.newThread("agent finding", "--as", "agent")
 	l.sent = f.newThread("note")
-	f.unposted(in("!"), "reply", l.sent, "--as", "dev")
+	f.unposted(in("!"), "reply", l.sent, "--as", "dev", "--now")
 	l.done = f.newThread("old")
 	f.ok(nil, "resolve", l.done)
 	return l

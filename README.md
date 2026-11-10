@@ -91,17 +91,19 @@ create one. Its body is fixed when it is written:
   its author. Asked to polish, the agent replies with only the comment text,
   so `!` after it posts exactly that.
 
-A send posts as soon as it is saved by `revai new` or `revai reply`, after any
-earlier sends of the same thread still waiting, so replies keep their order.
-The first posted send of a local thread starts a Bitbucket comment (inline
-when the thread is anchored) and links the thread to it; later sends post as
-replies.
+A send is saved as `queued` and nothing reaches Bitbucket until `revai post`,
+so a review is written locally and published in one go, as with a Bitbucket
+review. `revai status` counts the queued sends and `revai post --dry-run`
+lists what would be posted. `--now` on `revai new` or `revai reply` posts the
+thread's waiting sends as soon as the send is saved.
 
-A send that cannot be posted is kept as `failed` with its error, and the
-command exits 1 after printing the saved message. Nothing is marked posted
-without a `remote_id` from Bitbucket. `revai post` retries every send that
-has not posted; a failure stops the rest of that thread's sends while other
-threads continue. `revai post --dry-run` lists what would be posted.
+`revai post` publishes each thread's sends in order, so replies keep their
+order. The first posted send of a local thread starts a Bitbucket comment
+(inline when the thread is anchored) and links the thread to it; later sends
+post as replies. A send that cannot be posted is kept as `failed` with its
+error and is retried by the next `revai post`; a failure stops the rest of
+that thread's sends while other threads continue, and the command exits 1.
+Nothing is marked posted without a `remote_id` from Bitbucket.
 
 ## Storage
 
@@ -136,12 +138,13 @@ overrides the review; a bare PR number selects `pr-<number>`.
 revai status                                   current review, counts, agent run
 revai list [--waiting-on agent|dev] [--path P] [--origin O] [--all]
 revai show THREAD | --all                      rendered thread(s)
-revai new [--path P --lines A-B [--side old]] [--as agent] < body
-revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a send
+revai new [--path P --lines A-B [--side old]] [--as agent] [--now] < body
+revai reply THREAD --as dev|agent [--now] < body
+                                               a body of `!` or `! <text>` is a send
 revai resolve THREAD | reopen THREAD           local status
 revai read THREAD                              mark seen (replying as dev does too)
 revai sync [--local]                           re-place local threads and pull the PR
-revai post [--dry-run]                         retry sends that have not posted
+revai post [--dry-run]                         post queued and failed sends
 revai context [--set]                          the agent's brief (stdin with --set)
 revai agent review|reply|cancel|reset          run, stop or reset the review agent
 ```
@@ -232,6 +235,8 @@ Sync runs only on request, never on a schedule.
   place.
 - Every developer `comment` requests an agent reply run, unless
   `vim.g.revai_auto_agent` is false.
+- `<leader>mp` (`:ReviewPost`) shows how many sends are queued, asks for
+  confirmation, then runs `revai post`. `<leader>mi` shows the queued count.
 
 ## Build
 

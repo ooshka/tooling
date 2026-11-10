@@ -98,9 +98,11 @@ func commands() []command {
 			{name: "lines", value: true},
 			{name: "side", value: true, choices: []string{"new", "old"}},
 			{name: "as", value: true, choices: model.LocalAuthors},
+			{name: "now"},
 		}, cmdNew, false},
 		{"reply", "reply THREAD --as dev|agent; body on stdin", []flagSpec{
 			{name: "as", value: true, choices: model.LocalAuthors},
+			{name: "now"},
 		}, cmdReply, false},
 		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }, true},
 		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }, true},
@@ -565,7 +567,7 @@ func cmdNew(c *ctx) error {
 	if err := r.Save(t); err != nil {
 		return err
 	}
-	if msg.Kind != "send" {
+	if msg.Kind != "send" || !c.args.has("now") {
 		return c.emit(t, t.ID)
 	}
 	_, perr := postNew(c, r, t.ID, msg.ID)
@@ -620,6 +622,9 @@ func cmdReply(c *ctx) error {
 	}
 	if msg.Kind != "send" {
 		return c.emit(msg, msg.ID)
+	}
+	if !c.args.has("now") {
+		return c.emit(msg, msg.ID+" "+msg.Send.State)
 	}
 	msg, perr := postNew(c, r, id, msg.ID)
 	if msg.ID == "" {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -219,7 +220,7 @@ func TestSyncAttachesRepliesToPostedLocalThread(t *testing.T) {
 	f := newFixture(t, testRemote)
 	fb := newFakeBitbucket(t, f)
 	f.ok(nil, "sync")
-	id := f.newThread("! Please fix the loop")
+	id := f.newThread("! Please fix the loop", "--now")
 	root := fb.comment(990001)
 	root["comments"] = append(root["comments"].([]any), map[string]any{
 		"id": 990100.0, "version": 0.0, "text": "Done.", "createdDate": 4102444900000.0,
@@ -265,25 +266,49 @@ func TestPRReviewByNumber(t *testing.T) {
 	eq(t, f.obj(nil, "status")["review"], "pr-7332")
 }
 
-func TestSendPostsWhenSaved(t *testing.T) {
+func TestSendsQueueUntilPosted(t *testing.T) {
 	f := newFixture(t, testRemote)
 	fb := newFakeBitbucket(t, f)
 	f.ok(nil, "sync")
 
 	reply := f.obj(in("! Agreed, fixing."), "reply", "bb609754", "--as", "dev")
-	eq(t, []any{reply["send"].(map[string]any)["state"], reply["send"].(map[string]any)["remote_id"]}, []any{"posted", 990001.0})
-	eq(t, fb.posts[0]["parent"], map[string]any{"id": 609754.0})
-
+	eq(t, reply["send"].(map[string]any)["state"], "queued")
 	general := f.obj(in("! A general note."), "new")
-	eq(t, general["remote"].(map[string]any)["comment_id"], 990002.0)
 	f.ok(in("! And a follow-up."), "reply", general["id"].(string), "--as", "dev")
-	eq(t, fb.posts[2]["parent"], map[string]any{"id": 990002.0})
+	eq(t, len(fb.posts), 0)
+	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["queued"], 3.0)
+
+	sends := f.obj(nil, "post")["sends"].([]any)
+	eq(t, len(sends), 3)
 	eq(t, len(fb.posts), 3)
+	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["queued"], 0.0)
+	parents := map[any]bool{}
+	for _, p := range fb.posts {
+		parents[fmt.Sprint(p["parent"])] = true
+	}
+	eq(t, parents[fmt.Sprint(map[string]any{"id": 609754.0})], true)
+	general = f.obj(nil, "show", general["id"].(string))
+	eq(t, parents[fmt.Sprint(map[string]any{"id": general["remote"].(map[string]any)["comment_id"]})], true)
 
 	again := f.remoteSync()
 	eq(t, []any{again["added"], again["removed"]}, []any{[]any{}, []any{}})
 	eq(t, len(f.obj(nil, "show", general["id"].(string))["messages"].([]any)), 2)
 	eq(t, len(f.obj(nil, "show", "bb609754")["messages"].([]any)), 3)
+}
+
+func TestSendNowPostsWhenSaved(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	f.ok(nil, "sync")
+
+	reply := f.obj(in("! Agreed, fixing."), "reply", "bb609754", "--as", "dev", "--now")
+	eq(t, []any{reply["send"].(map[string]any)["state"], reply["send"].(map[string]any)["remote_id"]}, []any{"posted", 990001.0})
+	eq(t, fb.posts[0]["parent"], map[string]any{"id": 609754.0})
+
+	general := f.obj(in("! A general note."), "new", "--now")
+	eq(t, general["remote"].(map[string]any)["comment_id"], 990002.0)
+	eq(t, len(fb.posts), 2)
+
 }
 
 func TestFailedSendKeepsThreadOrderUntilRetried(t *testing.T) {
@@ -294,11 +319,11 @@ func TestFailedSendKeepsThreadOrderUntilRetried(t *testing.T) {
 	f.git("add", "a.txt")
 	f.git("commit", "-qm", "a")
 	// The fake PR's latest commit is not in the local repository.
-	th := f.unposted(in("! On a line."), "new", "--path", "a.txt", "--lines", "1")
+	th := f.unposted(in("! On a line."), "new", "--path", "a.txt", "--lines", "1", "--now")
 	id := th["id"].(string)
 	contains(t, th["messages"].([]any)[0].(map[string]any)["send"].(map[string]any)["error"].(string), "push or fetch")
 
-	m := f.unposted(in("! Second."), "reply", id, "--as", "dev")
+	m := f.unposted(in("! Second."), "reply", id, "--as", "dev", "--now")
 	eq(t, m["send"].(map[string]any)["state"], "queued")
 	eq(t, len(fb.posts), 0)
 
