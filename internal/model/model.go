@@ -54,6 +54,32 @@ type Thread struct {
 	Status   string    `json:"status"`
 	Remote   *Remote   `json:"remote"`
 	Messages []Message `json:"messages"`
+	// ReadThrough is the id of the last message the developer has seen.
+	ReadThrough string `json:"read_through,omitempty"`
+}
+
+// Unread reports whether anyone but the developer wrote after the last
+// message the developer has seen.
+func (t Thread) Unread() bool {
+	start := 0
+	for i, m := range t.Messages {
+		if m.ID == t.ReadThrough {
+			start = i + 1
+		}
+	}
+	for _, m := range t.Messages[start:] {
+		if m.Author != "dev" {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkRead records every message as seen by the developer.
+func (t *Thread) MarkRead() {
+	if n := len(t.Messages); n > 0 {
+		t.ReadThrough = t.Messages[n-1].ID
+	}
 }
 
 // WaitingOn reports who is expected to write next: "agent", "dev" or "".

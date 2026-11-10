@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"revai/internal/agent"
 	"revai/internal/gitx"
 	"revai/internal/model"
 	"revai/internal/store"
@@ -24,6 +25,16 @@ type Env struct {
 	Stderr   io.Writer
 	Cwd      string
 	DataHome string
+	// Agent is set when running inside the review agent, which may not act
+	// as the developer.
+	Agent bool
+	// Review is the default review key when --review is not given.
+	Review string
+	// Claude and Model configure the agent process; Environ is its base
+	// environment.
+	Claude  string
+	Model   string
+	Environ []string
 }
 
 func OSEnv() Env {
@@ -35,6 +46,10 @@ func OSEnv() Env {
 	return Env{
 		Stdin: os.Stdin, StdinTTY: tty, Stdout: os.Stdout, Stderr: os.Stderr,
 		Cwd: cwd, DataHome: os.Getenv("XDG_DATA_HOME"),
+		Agent:  os.Getenv(agent.EnvAgent) != "",
+		Review: os.Getenv(agent.EnvReview),
+		Claude: os.Getenv("REVAI_CLAUDE"), Model: os.Getenv("REVAI_AGENT_MODEL"),
+		Environ: os.Environ(),
 	}
 }
 
@@ -49,6 +64,8 @@ type command struct {
 	help  string
 	flags []flagSpec
 	run   func(*ctx) error
+	// devOnly commands are refused inside the review agent.
+	devOnly bool
 }
 
 type ctx struct {
@@ -61,25 +78,30 @@ var common = []flagSpec{{name: "json"}, {name: "review", value: true}}
 
 func commands() []command {
 	return []command{
-		{"status", "current review and counts", nil, cmdStatus},
+		{"status", "current review and counts", nil, cmdStatus, false},
 		{"list", "list threads", []flagSpec{
 			{name: "waiting-on", value: true, choices: model.LocalAuthors},
 			{name: "path", value: true},
 			{name: "origin", value: true, choices: model.Origins},
 			{name: "all"},
-		}, cmdList},
-		{"show", "show THREAD or --all", []flagSpec{{name: "all"}}, cmdShow},
+		}, cmdList, false},
+		{"show", "show THREAD or --all", []flagSpec{{name: "all"}}, cmdShow, false},
 		{"new", "start a thread; body on stdin", []flagSpec{
 			{name: "path", value: true},
 			{name: "lines", value: true},
 			{name: "side", value: true, choices: []string{"new", "old"}},
 			{name: "as", value: true, choices: model.LocalAuthors},
-		}, cmdNew},
+		}, cmdNew, false},
 		{"reply", "reply THREAD --as dev|agent; body on stdin", []flagSpec{
 			{name: "as", value: true, choices: model.LocalAuthors},
-		}, cmdReply},
-		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }},
-		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }},
+		}, cmdReply, false},
+		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }, true},
+		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }, true},
+		{"read", "mark THREAD read", nil, cmdRead, true},
+		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
+		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
+			{name: "model", value: true},
+		}, cmdAgent, true},
 	}
 }
 
@@ -119,7 +141,12 @@ func Main(argv []string, env Env) int {
 		return 2
 	}
 	c := &ctx{env: env, args: args, json: args.has("json")}
-	if err := cmd.run(c); err != nil {
+	if cmd.devOnly && env.Agent {
+		err = errorf("%s is not available to the review agent", cmd.name)
+	} else {
+		err = cmd.run(c)
+	}
+	if err != nil {
 		var ue usageError
 		code := 1
 		if errors.As(err, &ue) {
@@ -153,7 +180,26 @@ func (c *ctx) emit(data any, text string) error {
 }
 
 func (c *ctx) review() (store.Review, error) {
-	return store.Resolve(c.env.Cwd, c.env.DataHome, c.args.get("review"))
+	key := c.args.get("review")
+	if key == "" {
+		key = c.env.Review
+	}
+	return store.Resolve(c.env.Cwd, c.env.DataHome, key)
+}
+
+// author is the --as value, refusing the developer's identity inside the agent.
+func (c *ctx) author(fallback string) (string, error) {
+	as := c.args.get("as")
+	if as == "" {
+		as = fallback
+	}
+	if as == "" {
+		return "", usageError{"--as is required"}
+	}
+	if c.env.Agent && as != "agent" {
+		return "", errorf("the review agent can only write --as agent")
+	}
+	return as, nil
 }
 
 func (c *ctx) body() (string, error) {
@@ -183,13 +229,16 @@ type summary struct {
 	Messages   int           `json:"messages"`
 	Queued     int           `json:"queued"`
 	FirstLine  string        `json:"first_line"`
+	Pending    bool          `json:"pending"`
+	Unread     bool          `json:"unread"`
 	LastAuthor *string       `json:"last_author"`
 	UpdatedAt  *string       `json:"updated_at"`
 }
 
-func summarize(t model.Thread) summary {
+func summarize(t model.Thread, run *agent.State) summary {
 	s := summary{ID: t.ID, Origin: t.Origin, Status: t.Status, Anchor: t.Anchor, Remote: t.Remote,
-		Messages: len(t.Messages), Queued: t.Queued()}
+		Messages: len(t.Messages), Queued: t.Queued(), Pending: run.Pending(t),
+		Unread: t.Unread()}
 	if w := t.WaitingOn(); w != "" {
 		s.WaitingOn = &w
 	}
@@ -277,17 +326,18 @@ func cmdStatus(c *ctx) error {
 		}
 		counts["queued"] += t.Queued()
 	}
+	run, err := agent.Current(r)
+	if err != nil {
+		return err
+	}
 	data := map[string]any{
-		"review": r.Key, "path": r.Path, "exists": r.Exists(),
+		"review": r.Key, "path": r.Path, "exists": r.Exists(), "agent": run,
 		"base": meta.Base, "head": meta.Head, "pr_id": meta.PRID, "session": meta.Session,
 		"counts": counts,
 	}
 	session := "-"
-	if id, ok := meta.Session["id"].(string); ok && id != "" {
-		session = id
-		if cost, ok := meta.Session["cost"]; ok && cost != nil {
-			session += fmt.Sprintf(" (cost %v)", cost)
-		}
+	if meta.Session != nil && meta.Session.ID != "" {
+		session = fmt.Sprintf("%s ($%.2f over %d runs)", meta.Session.ID, meta.Session.Cost, meta.Session.Runs)
 	}
 	text := strings.Join([]string{
 		fmt.Sprintf("review   %s (%s)", store.DescribeReviewKey(r.Key), r.Key),
@@ -297,6 +347,7 @@ func cmdStatus(c *ctx) error {
 		fmt.Sprintf("waiting  %d on agent, %d on dev", counts["waiting_on_agent"], counts["waiting_on_dev"]),
 		fmt.Sprintf("queued   %d", counts["queued"]),
 		"session  " + session,
+		"agent    " + describeRun(run),
 	}, "\n")
 	return c.emit(data, text)
 }
@@ -307,6 +358,10 @@ func cmdList(c *ctx) error {
 		return err
 	}
 	threads, err := r.Threads()
+	if err != nil {
+		return err
+	}
+	run, err := agent.Current(r)
 	if err != nil {
 		return err
 	}
@@ -325,7 +380,7 @@ func cmdList(c *ctx) error {
 		case c.args.has("origin") && t.Origin != c.args.get("origin"):
 		case path != "" && (t.Anchor == nil || t.Anchor.Path != path):
 		default:
-			s := summarize(t)
+			s := summarize(t, run)
 			rows = append(rows, s)
 			text = append(text, fmt.Sprintf("%s  %-6s %s  [%s]  %s", t.ID, t.Origin, location(t), stateLabel(t), s.FirstLine))
 		}
@@ -438,9 +493,13 @@ func cmdNew(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	as := c.args.get("as")
-	if as == "" {
-		as = "dev"
+	fallback := "dev"
+	if c.env.Agent {
+		fallback = "agent"
+	}
+	as, err := c.author(fallback)
+	if err != nil {
+		return err
 	}
 	msg, err := model.MakeMessage(as, body, nil)
 	if err != nil {
@@ -500,9 +559,9 @@ func cmdReply(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	as := c.args.get("as")
-	if as == "" {
-		return usageError{"--as is required"}
+	as, err := c.author("")
+	if err != nil {
+		return err
 	}
 	r, err := c.review()
 	if err != nil {
@@ -524,6 +583,9 @@ func cmdReply(c *ctx) error {
 		}
 		msg = m
 		t.Messages = append(t.Messages, m)
+		if as == "dev" {
+			t.MarkRead()
+		}
 		if t.Status == "resolved" && m.Kind == "comment" {
 			t.Status = "open"
 		}
@@ -551,5 +613,126 @@ func setStatus(c *ctx, status string) error {
 	if err != nil {
 		return err
 	}
-	return c.emit(summarize(t), t.ID+" "+status)
+	return c.emit(summarize(t, nil), t.ID+" "+status)
+}
+
+func cmdContext(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	if c.args.has("set") {
+		body, err := c.body()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(body) == "" {
+			return errorf("empty context")
+		}
+		if err := r.SetContext(strings.TrimRight(body, "\n") + "\n"); err != nil {
+			return err
+		}
+		return c.emit(map[string]any{"path": r.ContextPath()}, "")
+	}
+	text, err := r.Context()
+	if err != nil {
+		return err
+	}
+	var data any
+	if text != "" {
+		data = text
+	}
+	return c.emit(map[string]any{"context": data}, strings.TrimRight(text, "\n"))
+}
+
+func cmdAgent(c *ctx) error {
+	what, err := c.onePositional("review, reply, cancel or reset")
+	if err != nil {
+		return err
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	switch what {
+	case "reset":
+		if err := agent.ResetSession(r); err != nil {
+			return err
+		}
+		return c.emit(map[string]any{"session": nil}, "the next agent request starts a new session")
+	case "cancel":
+		st, err := agent.Cancel(r)
+		if err != nil {
+			return err
+		}
+		if st == nil {
+			return errorf("the agent is not running")
+		}
+		return c.emit(map[string]any{"cancelled": st}, "cancelled the agent's "+string(st.Request)+" run")
+	case "review", "reply":
+	default:
+		return usageError{"expected review, reply, cancel or reset"}
+	}
+	model := c.args.get("model")
+	if model == "" {
+		model = c.env.Model
+	}
+	out, err := agent.Run(r, agent.Request(what), agent.Options{Claude: c.env.Claude, Model: model, Environ: c.env.Environ})
+	if err != nil {
+		return err
+	}
+	if out.Runs == nil {
+		out.Runs = []agent.Result{}
+	}
+	var text []string
+	switch {
+	case out.Queued:
+		text = append(text, "the agent is running; it will "+what+" when it finishes")
+	case out.Cancelled:
+		text = append(text, "cancelled")
+	case len(out.Runs) == 0:
+		text = append(text, "no threads are waiting on the agent")
+	}
+	for _, res := range out.Runs {
+		text = append(text, fmt.Sprintf("%s: %s ($%.2f, session $%.2f)", res.Request, strings.TrimSpace(res.Result), res.Cost, res.TotalCost))
+	}
+	if err := c.emit(out, strings.Join(text, "\n")); err != nil {
+		return err
+	}
+	for _, res := range out.Runs {
+		if res.IsError {
+			return errorf("agent reported an error: %s", res.Result)
+		}
+	}
+	return nil
+}
+
+func describeRun(run *agent.State) string {
+	if run == nil {
+		return "idle"
+	}
+	text := fmt.Sprintf("running %s since %s", run.Request, run.StartedAt)
+	if run.Next != "" {
+		text += ", then " + string(run.Next)
+	}
+	return text
+}
+
+func cmdRead(c *ctx) error {
+	id, err := c.onePositional("THREAD")
+	if err != nil {
+		return err
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	t, err := r.Update(id, func(t *model.Thread) error {
+		t.MarkRead()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return c.emit(summarize(t, nil), t.ID+" read")
 }

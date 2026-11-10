@@ -34,11 +34,16 @@ func DataRoot(dataHome string) string {
 // WriteJSON writes atomically: a temporary file in the same directory, then
 // a rename.
 func WriteJSON(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
+		return err
+	}
+	return writeFile(path, append(data, '\n'))
+}
+
+// writeFile writes atomically through a temporary file and a rename.
+func writeFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
@@ -46,7 +51,7 @@ func WriteJSON(path string, v any) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -101,10 +106,18 @@ func DescribeReviewKey(key string) string {
 }
 
 type Meta struct {
-	Base    *string        `json:"base"`
-	Head    *string        `json:"head"`
-	PRID    *int           `json:"pr_id"`
-	Session map[string]any `json:"session"`
+	Base    *string  `json:"base"`
+	Head    *string  `json:"head"`
+	PRID    *int     `json:"pr_id"`
+	Session *Session `json:"session"`
+}
+
+// Session is the review's agent session and the running cost of every
+// request made in it.
+type Session struct {
+	ID   string  `json:"id"`
+	Cost float64 `json:"cost"`
+	Runs int     `json:"runs"`
 }
 
 type Review struct {
@@ -128,6 +141,28 @@ func (r Review) Meta() (Meta, error) {
 		return Meta{}, nil
 	}
 	return m, err
+}
+
+func (r Review) SaveMeta(m Meta) error {
+	return WriteJSON(r.MetaPath(), m)
+}
+
+func (r Review) ContextPath() string { return filepath.Join(r.Path, "context.md") }
+
+// Context is the agent's brief of the change, or "" when there is none.
+func (r Review) Context() (string, error) {
+	data, err := os.ReadFile(r.ContextPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+func (r Review) SetContext(text string) error {
+	if err := r.Ensure(); err != nil {
+		return err
+	}
+	return writeFile(r.ContextPath(), []byte(text))
 }
 
 // Ensure creates review.json on first write.

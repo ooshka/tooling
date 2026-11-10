@@ -28,8 +28,8 @@ the agent that never leaves the machine.
 ```
             ┌──────────────┐   ┌──────────────────┐
             │   Neovim UI  │   │ Agent (claude -p)│
-            │ signs, float,│   │ skills: review,  │
-            │ quickfix     │   │ reply, post      │
+            │ signs, float,│   │ instructions:    │
+            │ quickfix     │   │ review,reply,post│
             └──────┬───────┘   └────────┬─────────┘
                    │  revai CLI (JSON)  │
                    └─────────┬──────────┘
@@ -61,6 +61,7 @@ Thread
   remote        { comment_id, version, state: open|resolved } | null
   status        open | resolved | orphaned
   messages      [Message]
+  read_through  id of the last message the developer has seen
 
 Message
   id
@@ -115,10 +116,16 @@ revai show THREAD | --all                      rendered thread(s)
 revai new --path P --lines A-B [--side old] [--as agent] < body
 revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a send
 revai resolve THREAD | reopen THREAD           local status
+revai read THREAD                              mark seen (replying as dev does too)
 revai sync                                     pull remote, re-anchor local threads
 revai post [MESSAGE | --queued] [--dry-run]    send queued messages
+revai context [--set]                          the agent's brief (stdin with --set)
+revai agent review|reply|cancel|reset          run, stop or reset the review agent
 revai gc                                       archive reviews of closed PRs
 ```
+
+A thread is unread when anyone but the developer wrote after its
+`read_through` message.
 
 "Waiting on" is derived from each thread's last message: a thread whose last
 message is a developer `comment` is waiting on the agent; a `send` never is.
@@ -154,29 +161,40 @@ Sync is only ever run on request, never on a schedule.
 - Only `send` messages are posted, and only the developer creates them.
 - Polishing happens in the discussion: asked to polish, the agent replies with
   only the comment text, so a bare `!` after it queues exactly that text.
-- The `revai-post` skill runs in an interactive session: it previews each
-  queued message (`revai post --dry-run`), and posts only after the developer
-  confirms. The background agent is never allowed to run `revai post`.
+- Posting runs in an interactive `claude` session that revai starts with the
+  post instructions: it previews each queued message (`revai post --dry-run`),
+  and posts only after the developer confirms. The background agent is never allowed to run `revai post`.
 - A failed post leaves the message `failed` with its error; nothing is marked
   posted without a `remote_id` from Bitbucket.
 
 ### Agent
 
-- One `claude -p` session per review, its id and running cost kept in
-  `review.json`. The first request builds `context.md`: PR mode (base...HEAD
-  diff) or explore mode (the threads and the code they reference).
-- Skills:
-  - `revai-review`: review the change, creating threads with `--as agent`, and
+- revai owns all agent orchestration; clients only request runs and display
+  their state.
+- `revai agent review|reply` runs requests in the review's `claude -p`
+  session, its id and running cost kept in `review.json`. The first request
+  builds `context.md`: PR mode (base...HEAD diff) or explore mode (the threads
+  and the code they reference).
+- One run per review is active at a time, described in `agent.json`. A
+  request made during a run becomes that run's follow-up and returns at once;
+  however many arrive, one follow-up run serves them all. A reply run with no
+  thread waiting does nothing.
+- `revai list` marks threads the active run (or its follow-up) will answer as
+  `pending`, and `revai status` reports the run. `revai agent cancel` stops
+  the run, the agent's own commands, and the follow-up.
+- The agent runs with `REVAI_AGENT=1`, under which revai refuses everything
+  but agent-authored comments and the brief: no `--as dev`, sends, status
+  changes, posting or nested agent runs.
+- The agent's instructions are built into revai
+  (`internal/agent/instructions/`) and sent with each request. Nothing is
+  installed into Claude Code, so instructions never drift from the binary:
+  - review: review the change, creating threads with `--as agent`, and
     skip issues already raised in remote threads.
-  - `revai-reply`: reply to every thread waiting on the agent. When asked to
+  - reply: reply to every thread waiting on the agent. When asked to
     polish, reply with only the comment text, ready to post, with no preamble;
     anything else to say goes in a separate message before it.
-  - `revai-post`: interactive; preview and post queued messages.
-- Neovim starts the background agent automatically on every developer
-  `comment`. While a run is pending, further replies do not start new runs:
-  the next run answers every waiting thread.
-- Run queueing and status (pending, unread) stay in the Neovim client, keyed by
-  thread id.
+  - post: interactive; preview and post queued messages.
+- Neovim requests a reply run on every developer `comment`.
 
 ### Neovim client
 
@@ -191,7 +209,8 @@ Sync is only ever run on request, never on a schedule.
   place.
 - Keymaps keep the current `<leader>m` layout where it still applies.
 - Lives in the user's Neovim config (`~/.config/nvim`), not in this
-  repository. The CLI's `--json` output is the only interface between them.
+  repository. The CLI's `--json` output is the only interface between them,
+  and the client holds no review logic of its own: it invokes and renders.
 
 ## Implementation steps
 
@@ -206,14 +225,14 @@ Each step ends with tests passing and the tool usable at that level.
    navigation on top of the CLI, in `~/.config/nvim`; retire
    `user/review.lua`.
 4. **Agent.** Background queue, automatic runs on developer replies, session
-   handling against the CLI; the `revai-review` and `revai-reply` skills;
-   retire the `pr-*` skills.
+   handling against the CLI; review and reply instructions; retire the
+   `pr-*` skills.
 5. **Local anchoring.** Deterministic re-anchoring in `revai sync` for local
    threads, with orphan marking.
 6. **Bitbucket read.** PR discovery, activities fetch, remote threads in the
    store, manual `revai sync`. Tests against recorded API responses.
-7. **Bitbucket post.** `revai post` with dry-run previews, the `revai-post`
-   skill, failure handling. Confirm token scope first.
+7. **Bitbucket post.** `revai post` with dry-run previews, the interactive
+   post session and its instructions, failure handling. Confirm token scope first.
 8. **Housekeeping.** `revai gc`, branch-to-PR review renames, release builds
    and installation with `go install`.
 

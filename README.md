@@ -14,3 +14,6 @@ make test      # vet and run the tests
 make build     # bin/revai
 make install   # go install into $GOBIN (default ~/go/bin)
 ```
+
+The agent runs `claude` (override with `$REVAI_CLAUDE`) on the default model
+unless `$REVAI_AGENT_MODEL` or `revai agent --model` names one.

@@ -21,6 +21,11 @@ type fixture struct {
 	repo string
 	data string
 	cwd  string
+	// Fields copied into the Env of every run.
+	agent   bool
+	review  string
+	claude  string
+	environ []string
 }
 
 func newFixture(t *testing.T, remote string) *fixture {
@@ -69,7 +74,8 @@ func (f *fixture) git(args ...string) {
 // run invokes the CLI; a nil stdin behaves like a terminal.
 func (f *fixture) run(stdin *string, argv ...string) (int, string, string) {
 	var out, errb bytes.Buffer
-	env := Env{Stdout: &out, Stderr: &errb, Cwd: f.cwd, DataHome: f.data, StdinTTY: stdin == nil}
+	env := Env{Stdout: &out, Stderr: &errb, Cwd: f.cwd, DataHome: f.data, StdinTTY: stdin == nil,
+		Agent: f.agent, Review: f.review, Claude: f.claude, Environ: f.environ}
 	if stdin != nil {
 		env.Stdin = strings.NewReader(*stdin)
 	}
@@ -436,4 +442,33 @@ func TestUsage(t *testing.T) {
 	code, _, errs = f.run(nil, "list", "--bogus")
 	eq(t, code, 2)
 	contains(t, errs, "unknown option --bogus")
+}
+
+func unread(f *fixture) map[string]any {
+	out := map[string]any{}
+	for _, row := range f.list("--all") {
+		out[row["id"].(string)] = row["unread"]
+	}
+	return out
+}
+
+func TestUnread(t *testing.T) {
+	f := newFixture(t, testRemote)
+	mine := f.newThread("mine")
+	found := f.newThread("finding", "--as", "agent")
+	eq(t, unread(f), map[string]any{mine: false, found: true})
+
+	f.ok(in("answer"), "reply", mine, "--as", "agent")
+	eq(t, unread(f)[mine], true)
+	eq(t, f.obj(nil, "read", mine)["unread"], false)
+	eq(t, unread(f), map[string]any{mine: false, found: true})
+
+	f.ok(in("thanks"), "reply", found, "--as", "dev")
+	eq(t, unread(f)[found], false)
+	f.ok(in("more"), "reply", found, "--as", "agent")
+	eq(t, unread(f)[found], true)
+	eq(t, f.obj(nil, "show", found)["read_through"] != nil, true)
+
+	f.agent = true
+	contains(t, f.fails(nil, "read", found), "not available to the review agent")
 }
