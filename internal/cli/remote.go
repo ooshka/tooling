@@ -147,43 +147,139 @@ type postResult struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// cmdPost publishes queued and failed sends to the review's pull request: a
-// send on a thread linked to a remote comment becomes a reply, the first send
-// of any other thread starts a new comment, inline when the thread has an
-// anchor. A failed send stops the rest of its thread so replies keep their
-// order.
+// poster posts sends to one open pull request.
+type poster struct {
+	client        bitbucket.Client
+	project, repo string
+	pr            *bitbucket.PR
+	root          string
+}
+
+// newPoster finds the review's pull request and the credentials to post to
+// it. With open set, a pull request that is no longer open is refused.
+func newPoster(c *ctx, r store.Review, open bool) (*poster, error) {
+	meta, err := r.Meta()
+	if err != nil {
+		return nil, err
+	}
+	if meta.PR == nil {
+		return nil, errorf("this review has no pull request; run `revai sync` first")
+	}
+	base := bitbucketBase(c, r.RepoRoot)
+	if base == "" {
+		return nil, errorf("no Bitbucket server: set `git config revai.bitbucketUrl http://host:port` or $BITBUCKET_URL")
+	}
+	if c.env.BitbucketToken == "" {
+		return nil, errorf("set $BITBUCKET_READ_TOKEN to post to Bitbucket")
+	}
+	_, project, repo, err := gitx.ParseRemote(gitx.RemoteURL(r.RepoRoot))
+	if err != nil {
+		return nil, err
+	}
+	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken}
+	pr, err := client.PR(project, repo, meta.PR.ID)
+	if err != nil {
+		return nil, err
+	}
+	if open && pr.State != "OPEN" {
+		return nil, errorf("PR %d is %s", pr.ID, strings.ToLower(pr.State))
+	}
+	return &poster{client: client, project: project, repo: repo, pr: pr, root: r.RepoRoot}, nil
+}
+
+// postThread publishes a thread's queued and failed sends in order: a send on
+// a thread linked to a remote comment becomes a reply, the first send of any
+// other thread starts a new comment, inline when the thread has an anchor. A
+// failed send stops the rest of the thread so replies keep their order.
+func (p *poster) postThread(r store.Review, id string) ([]postResult, error) {
+	var results []postResult
+	_, err := r.Update(id, func(t *model.Thread) error {
+		results = nil
+		for i := range t.Messages {
+			m := &t.Messages[i]
+			if !pendingSend(*m) {
+				continue
+			}
+			res := postResult{Thread: t.ID, Message: m.ID, Action: postAction(*t, t.Remote != nil)}
+			posted, err := postSend(p.client, p.project, p.repo, p.pr, p.root, *t, m.Body)
+			if err != nil {
+				msg := err.Error()
+				m.Send.State, m.Send.Error = "failed", &msg
+				res.State, res.Error = "failed", msg
+				results = append(results, res)
+				return nil
+			}
+			m.Send.State, m.Send.RemoteID, m.Send.Error = "posted", &posted.ID, nil
+			if t.Remote == nil {
+				t.Remote = &model.Remote{CommentID: posted.ID, Version: posted.Version, State: "open"}
+			}
+			res.State, res.RemoteID = "posted", &posted.ID
+			results = append(results, res)
+		}
+		return nil
+	})
+	return results, err
+}
+
+func planThread(t model.Thread) []postResult {
+	var results []postResult
+	linked := t.Remote != nil
+	for _, m := range t.Messages {
+		if pendingSend(m) {
+			results = append(results, postResult{Thread: t.ID, Message: m.ID, Action: postAction(t, linked), State: "planned"})
+			linked = true
+		}
+	}
+	return results
+}
+
+// postNew publishes the send just added to a thread, after any earlier sends
+// of that thread still waiting. When it cannot be posted the send is kept as
+// failed with the reason, for `revai post` to retry.
+func postNew(c *ctx, r store.Review, threadID, msgID string) (model.Message, error) {
+	p, err := newPoster(c, r, true)
+	if err == nil {
+		_, err = p.postThread(r, threadID)
+	}
+	t, terr := r.Update(threadID, func(t *model.Thread) error {
+		for i := range t.Messages {
+			m := &t.Messages[i]
+			if m.ID == msgID && err != nil && m.Send.State == "queued" {
+				msg := err.Error()
+				m.Send.State, m.Send.Error = "failed", &msg
+			}
+		}
+		return nil
+	})
+	if terr != nil {
+		return model.Message{}, terr
+	}
+	for _, m := range t.Messages {
+		if m.ID != msgID {
+			continue
+		}
+		switch m.Send.State {
+		case "posted":
+			return m, nil
+		case "failed":
+			return m, errorf("not posted: %s; `revai post` retries", *m.Send.Error)
+		}
+		return m, errorf("not posted: an earlier send in this thread failed; `revai post` retries")
+	}
+	return model.Message{}, errorf("message %s not found", msgID)
+}
+
+// cmdPost publishes every queued and failed send of the review.
 func cmdPost(c *ctx) error {
 	r, err := c.review()
 	if err != nil {
 		return err
 	}
-	meta, err := r.Meta()
+	dry := c.args.has("dry-run")
+	p, err := newPoster(c, r, !dry)
 	if err != nil {
 		return err
 	}
-	if meta.PR == nil {
-		return errorf("this review has no pull request; run `revai sync` first")
-	}
-	base := bitbucketBase(c, r.RepoRoot)
-	if base == "" {
-		return errorf("no Bitbucket server: set `git config revai.bitbucketUrl http://host:port` or $BITBUCKET_URL")
-	}
-	if c.env.BitbucketToken == "" {
-		return errorf("set $BITBUCKET_READ_TOKEN to post to Bitbucket")
-	}
-	_, project, repo, err := gitx.ParseRemote(gitx.RemoteURL(r.RepoRoot))
-	if err != nil {
-		return err
-	}
-	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken}
-	pr, err := client.PR(project, repo, meta.PR.ID)
-	if err != nil {
-		return err
-	}
-	if pr.State != "OPEN" && !c.args.has("dry-run") {
-		return errorf("PR %d is %s", pr.ID, strings.ToLower(pr.State))
-	}
-
 	threads, err := r.Threads()
 	if err != nil {
 		return err
@@ -193,43 +289,15 @@ func cmdPost(c *ctx) error {
 		if !hasPendingSend(t) {
 			continue
 		}
-		if c.args.has("dry-run") {
-			linked := t.Remote != nil
-			for _, m := range t.Messages {
-				if pendingSend(m) {
-					results = append(results, postResult{Thread: t.ID, Message: m.ID, Action: postAction(t, linked), State: "planned"})
-					linked = true
-				}
-			}
+		if dry {
+			results = append(results, planThread(t)...)
 			continue
 		}
-		_, err := r.Update(t.ID, func(t *model.Thread) error {
-			for i := range t.Messages {
-				m := &t.Messages[i]
-				if !pendingSend(*m) {
-					continue
-				}
-				res := postResult{Thread: t.ID, Message: m.ID, Action: postAction(*t, t.Remote != nil)}
-				posted, err := postSend(client, project, repo, pr, r.RepoRoot, *t, m.Body)
-				if err != nil {
-					msg := err.Error()
-					m.Send.State, m.Send.Error = "failed", &msg
-					res.State, res.Error = "failed", msg
-					results = append(results, res)
-					return nil
-				}
-				m.Send.State, m.Send.RemoteID, m.Send.Error = "posted", &posted.ID, nil
-				if t.Remote == nil {
-					t.Remote = &model.Remote{CommentID: posted.ID, Version: posted.Version, State: "open"}
-				}
-				res.State, res.RemoteID = "posted", &posted.ID
-				results = append(results, res)
-			}
-			return nil
-		})
+		res, err := p.postThread(r, t.ID)
 		if err != nil {
 			return err
 		}
+		results = append(results, res...)
 	}
 
 	var text []string
@@ -248,7 +316,7 @@ func cmdPost(c *ctx) error {
 	if len(results) == 0 {
 		text = append(text, "nothing to post")
 	}
-	if err := c.emit(map[string]any{"pr": pr.ID, "dry_run": c.args.has("dry-run"), "sends": results}, strings.Join(text, "\n")); err != nil {
+	if err := c.emit(map[string]any{"pr": p.pr.ID, "dry_run": dry, "sends": results}, strings.Join(text, "\n")); err != nil {
 		return err
 	}
 	if failed > 0 {

@@ -103,10 +103,11 @@ func (t Thread) WaitingOn() string {
 	}
 }
 
-func (t Thread) Queued() int {
+// Sends counts the thread's sends in the given state.
+func (t Thread) Sends(state string) int {
 	n := 0
 	for _, m := range t.Messages {
-		if m.Send != nil && m.Send.State == "queued" {
+		if m.Send != nil && m.Send.State == state {
 			n++
 		}
 	}

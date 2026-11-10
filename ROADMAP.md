@@ -14,7 +14,7 @@ the agent that never leaves the machine.
 - Deterministic code for everything that can be deterministic (storage, sync,
   anchoring, posting). The agent reviews and discusses; it never manages files.
 - Nothing stored in the repository under review.
-- Nothing posted to Bitbucket without explicit confirmation.
+- Nothing posted to Bitbucket except a `send` the developer writes.
 
 ## Non-goals
 
@@ -29,7 +29,7 @@ the agent that never leaves the machine.
             ┌──────────────┐   ┌──────────────────┐
             │   Neovim UI  │   │ Agent (claude -p)│
             │ signs, float,│   │ instructions:    │
-            │ quickfix     │   │ review,reply,post│
+            │ quickfix     │   │ review, reply    │
             └──────┬───────┘   └────────┬─────────┘
                    │  revai CLI (JSON)  │
                    └─────────┬──────────┘
@@ -48,8 +48,8 @@ the agent that never leaves the machine.
   a message through the CLI; there is no file editing.
 - **The background agent** is a headless `claude -p` session per review,
   allowed only `Bash(revai *)` plus read-only code access. It never posts.
-- **Posting** runs in an interactive agent session the developer starts, which
-  previews every queued message before sending.
+- **Posting** happens when the developer saves a send: its exact text is
+  already in front of them, so saving it is the confirmation.
 
 ### Data model
 
@@ -119,7 +119,7 @@ revai reply THREAD --as dev|agent < body       a body of `!` or `! <text>` is a 
 revai resolve THREAD | reopen THREAD           local status
 revai read THREAD                              mark seen (replying as dev does too)
 revai sync                                     re-anchor local threads (and pull remote)
-revai post [--dry-run]                         send queued (and retry failed) sends
+revai post [--dry-run]                         retry sends that did not post
 revai context [--set]                          the agent's brief (stdin with --set)
 revai agent review|reply|cancel|reset          run, stop or reset the review agent
 revai gc                                       archive reviews of closed PRs
@@ -188,12 +188,16 @@ Sync is only ever run on request, never on a schedule.
 - Only `send` messages are posted, and only the developer creates them.
 - Polishing happens in the discussion: asked to polish, the agent replies with
   only the comment text, so a bare `!` after it queues exactly that text.
-- Posting runs in an interactive `claude` session that revai starts with the
-  post instructions: it previews each queued message (`revai post --dry-run`),
-  and posts only after the developer confirms. The background agent is never allowed to run `revai post`.
-- A failed post leaves the message `failed` with its error; nothing is marked
-  posted without a `remote_id` from Bitbucket. The next `revai post` retries
-  it. A failure stops the rest of that thread's sends, so replies keep their
+- A send posts as soon as it is saved: `revai new` or `revai reply` with a
+  `!` body creates the send and posts it, together with any earlier sends of
+  that thread still waiting. Saving is the developer's confirmation, since the
+  send's text is fixed and visible when it is written. The background agent
+  can neither create sends nor run `revai post`.
+- A failed post leaves the message `failed` with its error, and the command
+  that saved it exits non-zero; a send that cannot be posted at all (no PR,
+  server or token) fails the same way. Nothing is marked posted without a
+  `remote_id` from Bitbucket. `revai post` retries every send that did not
+  post, and `--dry-run` lists them. A failure stops the rest of that thread's sends, so replies keep their
   order; other threads still post. Orphaned threads without a remote comment
   are refused.
 
@@ -223,13 +227,12 @@ Sync is only ever run on request, never on a schedule.
   - reply: reply to every thread waiting on the agent. When asked to
     polish, reply with only the comment text, ready to post, with no preamble;
     anything else to say goes in a separate message before it.
-  - post: interactive; preview and post queued messages.
 - Neovim requests a reply run on every developer `comment`.
 
 ### Neovim client
 
 - Signs and quickfix built from `revai list --json`, coloured by origin and
-  marked by state (agent working, unread, waiting on you, queued, orphaned).
+  marked by state (agent working, unread, waiting on you, failed to post, orphaned).
 - A thread opens as a read-only timeline (author, time, public and private
   styled apart) with a compose buffer below it. Saving or closing the compose
   buffer adds the text as a developer message; empty text adds nothing. There
@@ -261,8 +264,8 @@ Each step ends with tests passing and the tool usable at that level.
    threads, with orphan marking.
 6. **Bitbucket read.** PR discovery, activities fetch, remote threads in the
    store, manual `revai sync`. Tests against recorded API responses.
-7. **Bitbucket post.** `revai post` with dry-run previews, the interactive
-   post session and its instructions, failure handling. Confirm token scope first.
+7. **Bitbucket post.** Sends post when saved, `revai post` retries with
+   dry-run previews, failure handling.
 8. **Housekeeping.** `revai gc`, release builds
    and installation with `go install`.
 

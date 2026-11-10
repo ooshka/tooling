@@ -110,7 +110,7 @@ func commands() []command {
 		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
-		{"post", "post messages to Bitbucket", []flagSpec{{name: "dry-run"}}, cmdPost, true},
+		{"post", "post queued and failed sends to Bitbucket", []flagSpec{{name: "dry-run"}}, cmdPost, true},
 	}
 }
 
@@ -237,6 +237,7 @@ type summary struct {
 	WaitingOn  *string       `json:"waiting_on"`
 	Messages   int           `json:"messages"`
 	Queued     int           `json:"queued"`
+	Failed     int           `json:"failed"`
 	FirstLine  string        `json:"first_line"`
 	Pending    bool          `json:"pending"`
 	Unread     bool          `json:"unread"`
@@ -246,7 +247,7 @@ type summary struct {
 
 func summarize(t model.Thread, run *agent.State) summary {
 	s := summary{ID: t.ID, Origin: t.Origin, Status: t.Status, Anchor: t.Anchor, Remote: t.Remote,
-		Messages: len(t.Messages), Queued: t.Queued(), Pending: run.Pending(t),
+		Messages: len(t.Messages), Queued: t.Sends("queued"), Failed: t.Sends("failed"), Pending: run.Pending(t),
 		Unread: t.Unread()}
 	if w := t.WaitingOn(); w != "" {
 		s.WaitingOn = &w
@@ -280,8 +281,11 @@ func stateLabel(t model.Thread) string {
 	if w := t.WaitingOn(); w != "" {
 		parts = append(parts, "waiting on "+w)
 	}
-	if q := t.Queued(); q > 0 {
+	if q := t.Sends("queued"); q > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", q))
+	}
+	if n := t.Sends("failed"); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed to post", n))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -327,13 +331,14 @@ func cmdStatus(c *ctx) error {
 		return err
 	}
 	counts := map[string]int{"threads": len(threads), "open": 0, "resolved": 0, "orphaned": 0,
-		"waiting_on_agent": 0, "waiting_on_dev": 0, "queued": 0}
+		"waiting_on_agent": 0, "waiting_on_dev": 0, "queued": 0, "failed": 0}
 	for _, t := range threads {
 		counts[t.Status]++
 		if w := t.WaitingOn(); w != "" {
 			counts["waiting_on_"+w]++
 		}
-		counts["queued"] += t.Queued()
+		counts["queued"] += t.Sends("queued")
+		counts["failed"] += t.Sends("failed")
 	}
 	run, err := agent.Current(r)
 	if err != nil {
@@ -354,7 +359,7 @@ func cmdStatus(c *ctx) error {
 		fmt.Sprintf("threads  %d (%d open, %d resolved, %d orphaned)",
 			counts["threads"], counts["open"], counts["resolved"], counts["orphaned"]),
 		fmt.Sprintf("waiting  %d on agent, %d on dev", counts["waiting_on_agent"], counts["waiting_on_dev"]),
-		fmt.Sprintf("queued   %d", counts["queued"]),
+		fmt.Sprintf("sends    %d queued, %d failed", counts["queued"], counts["failed"]),
 		"session  " + session,
 		"agent    " + describeRun(run),
 	}, "\n")
@@ -560,7 +565,17 @@ func cmdNew(c *ctx) error {
 	if err := r.Save(t); err != nil {
 		return err
 	}
-	return c.emit(t, t.ID)
+	if msg.Kind != "send" {
+		return c.emit(t, t.ID)
+	}
+	_, perr := postNew(c, r, t.ID, msg.ID)
+	if t, err = r.Load(t.ID); err != nil {
+		return err
+	}
+	if err := c.emit(t, t.ID); err != nil {
+		return err
+	}
+	return perr
 }
 
 func cmdReply(c *ctx) error {
@@ -603,7 +618,17 @@ func cmdReply(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	return c.emit(msg, msg.ID)
+	if msg.Kind != "send" {
+		return c.emit(msg, msg.ID)
+	}
+	msg, perr := postNew(c, r, id, msg.ID)
+	if msg.ID == "" {
+		return perr
+	}
+	if err := c.emit(msg, msg.ID+" "+msg.Send.State); err != nil {
+		return err
+	}
+	return perr
 }
 
 func setStatus(c *ctx, status string) error {

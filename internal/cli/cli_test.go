@@ -130,6 +130,22 @@ func (f *fixture) fails(stdin *string, argv ...string) string {
 	return errs
 }
 
+// unposted runs a command that saves a send it cannot post, returning its
+// JSON output.
+func (f *fixture) unposted(stdin *string, argv ...string) map[string]any {
+	f.t.Helper()
+	code, out, errs := f.run(stdin, append(argv, "--json")...)
+	if code != 1 {
+		f.t.Fatalf("revai %v exited %d, want 1: %s", argv, code, errs)
+	}
+	contains(f.t, errs, "not posted")
+	var v map[string]any
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		f.t.Fatalf("invalid JSON %q: %v", out, err)
+	}
+	return v
+}
+
 func (f *fixture) newThread(body string, argv ...string) string {
 	f.t.Helper()
 	return f.obj(in(body), append([]string{"new"}, argv...)...)["id"].(string)
@@ -261,11 +277,13 @@ func TestNewErrors(t *testing.T) {
 
 func TestNewSend(t *testing.T) {
 	f := newFixture(t, testRemote)
-	th := f.obj(in("! Please rename this"), "new")
+	th := f.unposted(in("! Please rename this"), "new")
 	m := th["messages"].([]any)[0].(map[string]any)
 	eq(t, m["kind"], "send")
 	eq(t, m["body"], "Please rename this")
-	eq(t, m["send"], map[string]any{"state": "queued", "remote_id": nil, "error": nil})
+	send := m["send"].(map[string]any)
+	eq(t, []any{send["state"], send["remote_id"]}, []any{"failed", nil})
+	contains(t, send["error"].(string), "no pull request")
 }
 
 func replyFixture(t *testing.T) (*fixture, string) {
@@ -290,14 +308,14 @@ func TestReplyOptionsBeforeThread(t *testing.T) {
 func TestReplyBareBangCopiesPrevious(t *testing.T) {
 	f, id := replyFixture(t)
 	f.ok(in("Polished text."), "reply", id, "--as", "agent")
-	m := f.obj(in("!\n"), "reply", id, "--as", "dev")
+	m := f.unposted(in("!\n"), "reply", id, "--as", "dev")
 	eq(t, []any{m["kind"], m["body"]}, []any{"send", "Polished text."})
-	eq(t, m["send"].(map[string]any)["state"], "queued")
+	eq(t, m["send"].(map[string]any)["state"], "failed")
 }
 
 func TestReplyBangWithText(t *testing.T) {
 	f, id := replyFixture(t)
-	m := f.obj(in("! my words"), "reply", id, "--as", "dev")
+	m := f.unposted(in("! my words"), "reply", id, "--as", "dev")
 	eq(t, []any{m["kind"], m["body"]}, []any{"send", "my words"})
 }
 
@@ -348,7 +366,7 @@ func newListFixture(t *testing.T) listFixture {
 	l.dev = f.newThread("dev q", "--path", "app.py", "--lines", "1")
 	l.agent = f.newThread("agent finding", "--as", "agent")
 	l.sent = f.newThread("note")
-	f.ok(in("!"), "reply", l.sent, "--as", "dev")
+	f.unposted(in("!"), "reply", l.sent, "--as", "dev")
 	l.done = f.newThread("old")
 	f.ok(nil, "resolve", l.done)
 	return l
@@ -386,7 +404,7 @@ func TestListSummaryFields(t *testing.T) {
 	l := newListFixture(t)
 	for _, row := range l.list() {
 		if row["id"] == l.sent {
-			eq(t, []any{row["queued"], row["waiting_on"], row["messages"]}, []any{1, nil, 2})
+			eq(t, []any{row["queued"], row["failed"], row["waiting_on"], row["messages"]}, []any{0, 1, nil, 2})
 			return
 		}
 	}
@@ -407,7 +425,7 @@ func TestStatusCounts(t *testing.T) {
 	l := newListFixture(t)
 	eq(t, l.obj(nil, "status")["counts"], map[string]any{
 		"threads": 4, "open": 3, "resolved": 1, "orphaned": 0,
-		"waiting_on_agent": 1, "waiting_on_dev": 1, "queued": 1,
+		"waiting_on_agent": 1, "waiting_on_dev": 1, "queued": 0, "failed": 1,
 	})
 }
 
