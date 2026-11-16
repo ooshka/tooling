@@ -46,8 +46,8 @@ status) and supports only Bitbucket Data Center.
   orchestration.
 - **Neovim** (in `~/.config/nvim`, `lua/user/revai/`) is a view over
   `revai list` / `revai show`; writing a message goes through the CLI.
-- **The agent** is a headless `claude -p` session per review, allowed only
-  `revai` commands plus read-only code access. It never posts.
+- **The agent** is a fresh headless `claude -p` session per request, allowed
+  only `revai` commands plus read-only code access. It never posts.
 
 ## Data model
 
@@ -111,8 +111,9 @@ Nothing is marked posted without a `remote_id` from Bitbucket.
 $XDG_DATA_HOME/revai/                       (default ~/.local/share/revai)
   <host>/<project>/<repo>/
     pr-<id>/ | branch-<name>/
-      review.json        base, head, PR, branch, agent session id and cost
+      review.json        base, head, PR, branch, agent spend
       context.md         the agent's brief of the change
+      discussion.md      the agent's record of what the review has established
       agent.json         the active agent run, if any
       threads/<id>.json  one file per thread
 ```
@@ -146,7 +147,8 @@ revai read THREAD                              mark seen (replying as dev does t
 revai sync [--local]                           re-place local threads and pull the PR
 revai post [--dry-run]                         post queued and failed sends
 revai context [--set]                          the agent's brief (stdin with --set)
-revai agent review|reply|cancel|reset          run, stop or reset the review agent
+revai agent review|reply|cancel|reset          run or stop the agent; reset forgets
+                                               its brief and discussion
 revai clear [--yes]                            delete the review; asks unless --yes
 ```
 
@@ -196,17 +198,29 @@ Sync runs only on request, never on a schedule.
 
 ## Agent
 
-- `revai agent review|reply` runs a request in the review's `claude -p`
-  session, whose id and running cost are kept in `review.json`. The first
-  request builds `context.md`: in PR mode from the base...HEAD diff, in
-  explore mode from the threads and the code they reference.
-- One run per review is active at a time. A request made during a run
-  becomes that run's follow-up and returns at once; however many arrive, one
-  follow-up run serves them all. A reply run with no thread waiting does
-  nothing.
-- `revai list` marks threads the active run (or its follow-up) will answer
-  as `pending`, and `revai status` reports the run. `revai agent cancel` stops
-  the run, the agent's own commands and the follow-up.
+- `revai agent review|reply` runs a request in a new `claude -p` session; the
+  running cost of every run is kept in `review.json`. Nothing carries over
+  between runs except what revai puts in the prompt:
+  - `context.md`, the brief of the change. A run writes it first when it is
+    missing or was written for an older HEAD: in PR mode from the
+    base...HEAD diff, in explore mode from the threads and the code they
+    reference.
+  - `discussion.md`, the record of decisions, open concerns and things ruled
+    out across threads, each entry naming its threads.
+  - For a reply run, every thread waiting on the agent in full, with the code
+    around its anchor.
+- A reply run answers its whole batch in one structured answer
+  (`--json-schema`): its replies, one line of summary, and the rewritten
+  discussion record or `null`. revai adds the replies, in order, to threads
+  of the batch that still wait on the agent, ignores replies to any other
+  thread, and reports batch threads left unanswered. The reply agent cannot
+  write threads itself.
+- One run per review is active at a time; a request made during a run is
+  refused. A reply run with no thread waiting does nothing.
+- `revai list` marks threads the active run will answer as `pending`, and
+  `revai status` reports the run. `revai agent cancel` stops the run and the
+  agent's own commands. `revai agent reset` deletes the brief and the
+  discussion record.
 - The agent runs with `REVAI_AGENT=1`, under which revai refuses everything
   but agent-authored comments and the brief: no `--as dev`, sends, status
   changes, posting or nested agent runs.
@@ -215,9 +229,9 @@ Sync runs only on request, never on a schedule.
   drift from the CLI:
   - **review:** review the change, creating threads as the agent, and skip
     issues already raised in remote threads.
-  - **reply:** reply to every thread waiting on the agent. When asked to
-    polish, reply with only the comment text, ready to post; anything else
-    goes in a separate message before it.
+  - **reply:** answer every thread in the batch and keep the discussion
+    record. When asked to polish, reply with only the comment text, ready to
+    post; anything else goes in a separate reply before it.
 - The agent never replies to remote messages on its own; it joins a remote
   thread only when the developer writes a private message there.
 - `claude` can be overridden with `$REVAI_CLAUDE`. The agent uses the default
@@ -237,8 +251,8 @@ Sync runs only on request, never on a schedule.
   Everything typed is the developer's, and only `!` has meaning.
 - The timeline re-renders when the thread changes, so agent replies appear in
   place.
-- Every developer `comment` requests an agent reply run, unless
-  `vim.g.revai_auto_agent` is false.
+- The agent runs only on request: `<leader>ms` asks it to answer every
+  thread waiting on it, as one batch, and `<leader>mr` to review the change.
 - `<leader>mp` (`:ReviewPost`) shows how many sends are queued, asks for
   confirmation, then runs `revai post`. `<leader>mi` shows the queued count.
 

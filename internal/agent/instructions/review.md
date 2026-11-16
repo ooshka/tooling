@@ -6,14 +6,15 @@ author of the change.
 
 ## Workflow
 
-1. **Know the change.** Read your brief (`revai context`). The base is the
-   `base` in `revai status --json`; the diff is `git diff <base>...HEAD`. If
-   the working tree has uncommitted changes, review the committed branch only
-   and say so in your final message.
+1. **Know the change.** Start from the brief. The base is the `base` in
+   `revai status --json`; the diff is `git diff <base>...HEAD`. If the
+   working tree has uncommitted changes, review the committed branch only and
+   say so in your final message.
 2. **Know what is already raised.** Read every thread, resolved ones included
-   (`revai show --all`). Do not open a thread for an issue that a remote
-   thread (messages from `remote:<user>`) or a developer thread already
-   raises. Do not repeat your own earlier findings either.
+   (`revai show --all`), and the discussion record. Do not open a thread for
+   an issue that a remote thread (messages from `remote:<user>`) or a
+   developer thread already raises, or that the record lists as ruled out.
+   Do not repeat your own earlier findings either.
 3. **Review.** Read the diff and as much surrounding code as needed to judge
    it: callers, tests, related modules. Look for:
    - correctness: logic errors, edge cases, error handling, resource handling,

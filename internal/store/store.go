@@ -125,8 +125,9 @@ type PR struct {
 	Synced string `json:"synced"`
 }
 
-// Session is the review's agent session and the running cost of every
-// request made in it.
+// Session is the review's agent spend: the session id of the latest run, and
+// the cost and count of every run. Each run is a new session; continuity
+// between runs comes from the brief and the discussion record.
 type Session struct {
 	ID   string  `json:"id"`
 	Cost float64 `json:"cost"`
@@ -178,6 +179,36 @@ func (r Review) SetContext(text string) error {
 		return err
 	}
 	return writeFile(r.ContextPath(), []byte(text))
+}
+
+func (r Review) DiscussionPath() string { return filepath.Join(r.Path, "discussion.md") }
+
+// Discussion is the agent's running record of what the review has
+// established across threads, or "" when there is none.
+func (r Review) Discussion() (string, error) {
+	data, err := os.ReadFile(r.DiscussionPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+func (r Review) SetDiscussion(text string) error {
+	if err := r.Ensure(); err != nil {
+		return err
+	}
+	return writeFile(r.DiscussionPath(), []byte(text))
+}
+
+// ForgetNotes removes the agent's brief and discussion record, so the next
+// run writes the brief anew.
+func (r Review) ForgetNotes() error {
+	for _, p := range []string{r.ContextPath(), r.DiscussionPath()} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // Ensure creates review.json on first write.

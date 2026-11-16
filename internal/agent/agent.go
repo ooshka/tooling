@@ -1,6 +1,6 @@
-// Package agent runs the review agent: one headless `claude -p` session per
-// review, resumed across requests, with its id and running cost kept in
-// review.json.
+// Package agent runs the review agent: one fresh headless `claude -p` session
+// per request, given the review's brief, its discussion record and the
+// threads to answer, with the running cost kept in review.json.
 package agent
 
 import (
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"revai/internal/gitx"
+	"revai/internal/model"
 	"revai/internal/store"
 )
 
@@ -51,6 +52,10 @@ var DisallowedTools = []string{
 	"Bash(revai agent:*)", "Bash(revai post:*)", "Bash(revai resolve:*)", "Bash(revai reopen:*)",
 }
 
+// replyDisallowed keeps a reply run from writing threads: its replies come
+// back in its answer and revai records them.
+var replyDisallowed = []string{"Bash(revai new:*)", "Bash(revai reply:*)"}
+
 type Request string
 
 const (
@@ -68,14 +73,19 @@ type Options struct {
 }
 
 type Result struct {
-	Request    Request `json:"request"`
-	Mode       string  `json:"mode"`
-	Session    string  `json:"session"`
-	NewSession bool    `json:"new_session"`
-	Cost       float64 `json:"cost"`
-	TotalCost  float64 `json:"total_cost"`
-	IsError    bool    `json:"is_error"`
-	Result     string  `json:"result"`
+	Request   Request `json:"request"`
+	Mode      string  `json:"mode"`
+	Session   string  `json:"session"`
+	Cost      float64 `json:"cost"`
+	TotalCost float64 `json:"total_cost"`
+	IsError   bool    `json:"is_error"`
+	Result    string  `json:"result"`
+	// Replied lists the threads a reply run answered; Unanswered the threads
+	// it was given and left waiting.
+	Replied    []string `json:"replied,omitempty"`
+	Unanswered []string `json:"unanswered,omitempty"`
+	// Discussion: the run rewrote the discussion record.
+	Discussion bool `json:"discussion,omitempty"`
 }
 
 type Error struct{ Msg string }
@@ -97,68 +107,147 @@ func Mode(root string) (mode, base string) {
 }
 
 type claudeOutput struct {
-	SessionID    string  `json:"session_id"`
-	TotalCostUSD float64 `json:"total_cost_usd"`
-	IsError      bool    `json:"is_error"`
-	Result       string  `json:"result"`
+	SessionID        string          `json:"session_id"`
+	TotalCostUSD     float64         `json:"total_cost_usd"`
+	IsError          bool            `json:"is_error"`
+	Result           string          `json:"result"`
+	StructuredOutput json.RawMessage `json:"structured_output"`
 }
 
-// runOnce makes one request of the review's agent session, starting a
-// session when there is none (or when the stored one no longer exists). The
-// caller holds the run lock.
-func runOnce(r store.Review, req Request, opts Options) (Result, error) {
+// runOnce makes one request in a new agent session. A reply run answers the
+// threads in ids. The caller holds the run lock.
+func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, error) {
 	mode, base := Mode(r.RepoRoot)
 	if req == Review && mode == "explore" {
 		return Result{}, Error{fmt.Sprintf("nothing to review: HEAD has no commits beyond %s; ask about code in threads instead", base)}
 	}
 	res := Result{Request: req, Mode: mode}
-	for attempt := 0; ; attempt++ {
-		meta, err := r.Meta()
-		if err != nil {
-			return res, err
-		}
-		var session *store.Session
-		if meta.Session != nil && meta.Session.ID != "" {
-			session = meta.Session
-		}
-		prompt := RequestPrompt(req)
-		if session == nil {
-			prompt = BootstrapPrompt(mode, base) + "\n" + prompt
-			b, h := base, gitx.HeadSHA(r.RepoRoot)
-			meta.Base, meta.Head = &b, h
-			if err := r.SaveMeta(meta); err != nil {
-				return res, err
-			}
-		}
-		out, stderr, err := invoke(r, session, prompt, opts)
-		if err != nil && session != nil && attempt == 0 && strings.Contains(stderr, "No conversation found") {
-			meta.Session = nil
-			if err := r.SaveMeta(meta); err != nil {
-				return res, err
-			}
-			continue
-		}
-		if err != nil {
-			return res, err
-		}
-
-		res.Session, res.Cost, res.IsError, res.Result = out.SessionID, out.TotalCostUSD, out.IsError, out.Result
-		res.NewSession = session == nil || session.ID != out.SessionID
-		next := store.Session{ID: out.SessionID, Cost: out.TotalCostUSD, Runs: 1}
-		if !res.NewSession {
-			next.Cost += session.Cost
-			next.Runs += session.Runs
-		}
-		if next.ID == "" && session != nil {
-			next = *session
-		}
-		res.TotalCost = next.Cost
-		meta.Session = &next
-		return res, r.SaveMeta(meta)
+	meta, err := r.Meta()
+	if err != nil {
+		return res, err
 	}
+	brief, err := r.Context()
+	if err != nil {
+		return res, err
+	}
+	discussion, err := r.Discussion()
+	if err != nil {
+		return res, err
+	}
+	head := gitx.HeadSHA(r.RepoRoot)
+	in := Input{Request: req, Mode: mode, Base: base, Repo: r.RepoRoot, Brief: brief, Discussion: discussion,
+		BriefStale: brief == "" || meta.Head == nil || head == nil || *meta.Head != *head}
+	for _, id := range ids {
+		t, err := r.Load(id)
+		if err != nil {
+			return res, err
+		}
+		in.Threads = append(in.Threads, t)
+	}
+
+	out, err := invoke(r, req, Prompt(in), opts)
+	if err != nil {
+		return res, err
+	}
+	res.Session, res.Cost, res.IsError, res.Result = out.SessionID, out.TotalCostUSD, out.IsError, out.Result
+	if !res.IsError && req == Reply {
+		if err := apply(r, ids, out, &res); err != nil {
+			return res, err
+		}
+	}
+
+	if meta, err = r.Meta(); err != nil {
+		return res, err
+	}
+	spent := store.Session{ID: out.SessionID, Cost: out.TotalCostUSD, Runs: 1}
+	if meta.Session != nil {
+		spent.Cost += meta.Session.Cost
+		spent.Runs += meta.Session.Runs
+	}
+	res.TotalCost = spent.Cost
+	meta.Session = &spent
+	if in.BriefStale && !res.IsError {
+		b := base
+		meta.Base, meta.Head = &b, head
+	}
+	return res, r.SaveMeta(meta)
 }
 
-func invoke(r store.Review, session *store.Session, prompt string, opts Options) (claudeOutput, string, error) {
+// apply records a reply run's answer: each reply to a thread the run was
+// given and that still waits on the agent, then the discussion record.
+func apply(r store.Review, ids []string, out claudeOutput, res *Result) error {
+	var ans Answer
+	raw := out.StructuredOutput
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage(unfence(out.Result))
+	}
+	if err := json.Unmarshal(raw, &ans); err != nil {
+		return Error{"agent answer is not valid JSON: " + clip(out.Result)}
+	}
+	res.Result = ans.Summary
+	given := map[string]bool{}
+	for _, id := range ids {
+		given[id] = true
+	}
+	replied := map[string]bool{}
+	for _, rep := range ans.Replies {
+		if !given[rep.Thread] {
+			continue
+		}
+		_, err := r.Update(rep.Thread, func(t *model.Thread) error {
+			if t.WaitingOn() != "agent" && !replied[t.ID] {
+				return nil
+			}
+			m, err := model.MakeMessage("agent", rep.Body, nil)
+			if err != nil {
+				return nil
+			}
+			t.Messages = append(t.Messages, m)
+			if !replied[t.ID] {
+				replied[t.ID] = true
+				res.Replied = append(res.Replied, t.ID)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		if !replied[id] {
+			res.Unanswered = append(res.Unanswered, id)
+		}
+	}
+	if ans.Discussion != nil && strings.TrimSpace(*ans.Discussion) != "" {
+		if err := r.SetDiscussion(strings.TrimRight(*ans.Discussion, "\n") + "\n"); err != nil {
+			return err
+		}
+		res.Discussion = true
+	}
+	return nil
+}
+
+// unfence strips a markdown code fence around a JSON answer.
+func unfence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	s = strings.TrimPrefix(s, "```")
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[i+1:]
+	}
+	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "```"))
+}
+
+func clip(s string) string {
+	if len(s) > 2000 {
+		return s[:2000]
+	}
+	return s
+}
+
+func invoke(r store.Review, req Request, prompt string, opts Options) (claudeOutput, error) {
 	claude := opts.Claude
 	if claude == "" {
 		claude = "claude"
@@ -176,8 +265,9 @@ func invoke(r store.Review, session *store.Session, prompt string, opts Options)
 	args = append(args, AllowedTools...)
 	args = append(args, "--disallowedTools")
 	args = append(args, DisallowedTools...)
-	if session != nil {
-		args = append(args, "--resume", session.ID)
+	if req == Reply {
+		args = append(args, replyDisallowed...)
+		args = append(args, "--json-schema", AnswerSchema)
 	}
 	args = append(args, "--", prompt)
 
@@ -198,12 +288,9 @@ func invoke(r store.Review, session *store.Session, prompt string, opts Options)
 		if runErr != nil && !errors.As(runErr, &exitErr) {
 			msg = fmt.Sprintf("could not run %s: %v", claude, runErr)
 		}
-		if len(msg) > 2000 {
-			msg = msg[:2000]
-		}
-		return out, stderr.String() + stdout.String(), Error{"agent failed: " + msg}
+		return out, Error{"agent failed: " + clip(msg)}
 	}
-	return out, "", nil
+	return out, nil
 }
 
 // runForwardingSignals runs cmd in its own process group, passing any signal
@@ -229,15 +316,8 @@ func runForwardingSignals(cmd *exec.Cmd, sigs <-chan os.Signal) error {
 	}
 }
 
-// ResetSession forgets the review's session; the next request starts anew.
-func ResetSession(r store.Review) error {
-	meta, err := r.Meta()
-	if err != nil {
-		return err
-	}
-	meta.Session = nil
-	if !r.Exists() {
-		return nil
-	}
-	return r.SaveMeta(meta)
+// Reset forgets the review's brief and discussion record; the next request
+// writes the brief anew.
+func Reset(r store.Review) error {
+	return r.ForgetNotes()
 }

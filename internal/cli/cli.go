@@ -112,7 +112,7 @@ func commands() []command {
 		{"read", "mark THREAD read", nil, cmdRead, true},
 		{"sync", "pull the PR's comments and re-place local threads", []flagSpec{{name: "local"}}, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
-		{"agent", "agent review|reply|cancel|reset: run, stop or reset the review agent", []flagSpec{
+		{"agent", "agent review|reply|cancel|reset: run or stop the review agent, or forget its brief and discussion", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
 		{"clear", "delete the review and all its threads; asks unless --yes", []flagSpec{{name: "yes"}}, cmdClear, true},
@@ -355,9 +355,9 @@ func cmdStatus(c *ctx) error {
 		"base": meta.Base, "head": meta.Head, "pr": meta.PR, "session": meta.Session,
 		"counts": counts,
 	}
-	session := "-"
-	if meta.Session != nil && meta.Session.ID != "" {
-		session = fmt.Sprintf("%s ($%.2f over %d runs)", meta.Session.ID, meta.Session.Cost, meta.Session.Runs)
+	spend := "-"
+	if meta.Session != nil && meta.Session.Runs > 0 {
+		spend = fmt.Sprintf("$%.2f over %d runs (last session %s)", meta.Session.Cost, meta.Session.Runs, meta.Session.ID)
 	}
 	text := strings.Join([]string{
 		fmt.Sprintf("review   %s (%s)", store.DescribeReviewKey(r.Key), r.Key),
@@ -366,7 +366,7 @@ func cmdStatus(c *ctx) error {
 			counts["threads"], counts["open"], counts["resolved"], counts["orphaned"]),
 		fmt.Sprintf("waiting  %d on agent, %d on dev", counts["waiting_on_agent"], counts["waiting_on_dev"]),
 		fmt.Sprintf("sends    %d queued, %d failed", counts["queued"], counts["failed"]),
-		"session  " + session,
+		"spend    " + spend,
 		"agent    " + describeRun(run),
 	}, "\n")
 	return c.emit(data, text)
@@ -731,10 +731,15 @@ func cmdAgent(c *ctx) error {
 	}
 	switch what {
 	case "reset":
-		if err := agent.ResetSession(r); err != nil {
+		if running, err := agent.Running(r); err != nil {
+			return err
+		} else if running {
+			return errorf("the agent is running; revai agent cancel first")
+		}
+		if err := agent.Reset(r); err != nil {
 			return err
 		}
-		return c.emit(map[string]any{"session": nil}, "the next agent request starts a new session")
+		return c.emit(map[string]any{"reset": true}, "forgot the agent's brief and discussion; the next request writes the brief anew")
 	case "cancel":
 		st, err := agent.Cancel(r)
 		if err != nil {
@@ -756,20 +761,18 @@ func cmdAgent(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	if out.Runs == nil {
-		out.Runs = []agent.Result{}
-	}
 	var text []string
 	switch {
-	case out.Queued:
-		text = append(text, "the agent is running; it will "+what+" when it finishes")
 	case out.Cancelled:
 		text = append(text, "cancelled")
 	case len(out.Runs) == 0:
 		text = append(text, "no threads are waiting on the agent")
 	}
 	for _, res := range out.Runs {
-		text = append(text, fmt.Sprintf("%s: %s ($%.2f, session $%.2f)", res.Request, strings.TrimSpace(res.Result), res.Cost, res.TotalCost))
+		text = append(text, fmt.Sprintf("%s: %s ($%.2f, review total $%.2f)", res.Request, strings.TrimSpace(res.Result), res.Cost, res.TotalCost))
+		if len(res.Unanswered) > 0 {
+			text = append(text, "unanswered: "+strings.Join(res.Unanswered, " "))
+		}
 	}
 	if err := c.emit(out, strings.Join(text, "\n")); err != nil {
 		return err
@@ -786,11 +789,7 @@ func describeRun(run *agent.State) string {
 	if run == nil {
 		return "idle"
 	}
-	text := fmt.Sprintf("running %s since %s", run.Request, run.StartedAt)
-	if run.Next != "" {
-		text += ", then " + string(run.Next)
-	}
-	return text
+	return fmt.Sprintf("running %s since %s", run.Request, run.StartedAt)
 }
 
 func cmdRead(c *ctx) error {

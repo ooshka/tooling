@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,11 +31,10 @@ func TestMain(m *testing.M) {
 }
 
 // fakeClaude writes a stand-in for `claude`. It logs its arguments and
-// environment, sleeps $FAKE_SLEEP seconds, answers every thread waiting on
-// the agent through revai, and prints the JSON in $FAKE_OUT. With $FAKE_LOST
-// set, a --resume fails the way a missing session does. With $FAKE_LATE set,
-// its first run also adds a developer comment and requests another reply, as
-// Neovim would while the run is active.
+// environment and sleeps $FAKE_SLEEP seconds. It then prints $FAKE_OUT when
+// set, or else a successful answer replying "answer" to every thread waiting
+// on the agent, with $FAKE_DISCUSSION as the discussion record (null when
+// unset).
 func fakeClaude(t *testing.T, f *fixture) (script, log string) {
 	t.Helper()
 	log = filepath.Join(f.tmp, "claude.log")
@@ -46,18 +46,15 @@ func fakeClaude(t *testing.T, f *fixture) (script, log string) {
   echo "ENV REVAI_AGENT=$REVAI_AGENT REVAI_REVIEW=$REVAI_REVIEW"
   echo "CWD $(pwd)"
 } >> "$FAKE_LOG"
-case " $* " in
-  *" --resume "*) if [ -n "$FAKE_LOST" ]; then echo "No conversation found with session ID: x" >&2; exit 1; fi ;;
-esac
-ids=$(revai list --waiting-on agent | cut -d' ' -f1)
 if [ -n "$FAKE_SLEEP" ]; then sleep "$FAKE_SLEEP"; fi
-for id in $ids; do echo "answer" | revai reply "$id" --as agent > /dev/null; done
-if [ -n "$FAKE_LATE" ] && [ ! -e "$FAKE_LOG.late" ]; then
-  touch "$FAKE_LOG.late"
-  echo late | env -u REVAI_AGENT revai new > /dev/null
-  env -u REVAI_AGENT revai agent reply --json > "$FAKE_LOG.queued"
-fi
-printf '%s' "$FAKE_OUT"
+if [ -n "$FAKE_OUT" ]; then printf '%s' "$FAKE_OUT"; exit 0; fi
+replies=""
+for id in $(revai list --waiting-on agent | cut -d' ' -f1); do
+  replies="$replies${replies:+,}{\"thread\":\"$id\",\"body\":\"answer\"}"
+done
+discussion=null
+if [ -n "$FAKE_DISCUSSION" ]; then discussion="\"$FAKE_DISCUSSION\""; fi
+printf '{"session_id":"s1","total_cost_usd":0.25,"is_error":false,"result":"","structured_output":{"summary":"Answered.","replies":[%s],"discussion":%s}}' "$replies" "$discussion"
 `
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -65,6 +62,7 @@ printf '%s' "$FAKE_OUT"
 	return script, log
 }
 
+// agentEnv makes script the agent; out, when not empty, is its whole output.
 func (f *fixture) agentEnv(script, log, out string, extra ...string) {
 	f.claude = script
 	f.environ = append(append(os.Environ(),
@@ -101,64 +99,113 @@ func runs(out map[string]any) []map[string]any {
 	return rs
 }
 
-const okOut = `{"session_id":"s1","total_cost_usd":0.25,"is_error":false,"result":"Answered 1 thread."}`
-
-func TestAgentStartsSessionWithBrief(t *testing.T) {
+func TestAgentReplyAnswersBatch(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
-	id := f.newThread("why?")
+	f.agentEnv(script, log, "")
+	f.write("app.py", "one\ntwo\nthree\n")
+	id := f.newThread("why?", "--path", "app.py", "--lines", "2")
+	general := f.newThread("and this?")
 	out := f.obj(nil, "agent", "reply")
-	eq(t, []any{out["queued"], out["cancelled"]}, []any{false, false})
+	eq(t, out["cancelled"], false)
 	res := runs(out)
 	eq(t, len(res), 1)
-	eq(t, []any{res[0]["session"], res[0]["new_session"], res[0]["cost"], res[0]["total_cost"], res[0]["mode"]},
-		[]any{"s1", true, 0.25, 0.25, "explore"})
+	eq(t, []any{res[0]["session"], res[0]["cost"], res[0]["total_cost"], res[0]["mode"], res[0]["result"]},
+		[]any{"s1", 0.25, 0.25, "explore", "Answered."})
+	replied := res[0]["replied"].([]any)
+	eq(t, len(replied), 2)
+	if !slices.Contains(replied, any(id)) || !slices.Contains(replied, any(general)) {
+		t.Fatalf("replied %v, want %s and %s", replied, id, general)
+	}
 	text := readLog(t, log)
 	contains(t, text, "-p\n--output-format\njson\n--effort\nlow\n")
 	contains(t, text, "--tools\nBash,Read,Grep,Glob\n--strict-mcp-config\n--disable-slash-commands\n--setting-sources\n\n")
 	contains(t, text, "Bash(revai:*)")
 	contains(t, text, "Bash(revai post:*)")
-	contains(t, text, "no change under review")
+	contains(t, text, "Bash(revai new:*)\nBash(revai reply:*)")
+	contains(t, text, "--json-schema\n{")
+	contains(t, text, "brief is missing")
+	contains(t, text, "no change\nunder review")
 	contains(t, text, "<instructions>\n# revai reply")
+	contains(t, text, "<discussion>\n(empty")
+	contains(t, text, "## Thread "+id+" · dev · app.py:2-2 (new side)")
+	contains(t, text, ">    2  two\n")
+	contains(t, text, "**dev** (comment):\nwhy?")
+	contains(t, text, "## Thread "+general+" · dev · general comment")
 	contains(t, text, "ENV REVAI_AGENT=1 REVAI_REVIEW=branch-feature%2Fx")
 	contains(t, text, "CWD "+f.repo)
-	if strings.Contains(text, "--resume") {
-		t.Fatal("first request resumed a session")
-	}
 	s := f.obj(nil, "status")
 	eq(t, s["session"], map[string]any{"id": "s1", "cost": 0.25, "runs": 1})
 	eq(t, s["base"], "main")
 	eq(t, s["agent"], nil)
-	eq(t, f.obj(nil, "show", id)["messages"].([]any)[1].(map[string]any)["author"], "agent")
+	msgs := f.obj(nil, "show", id)["messages"].([]any)
+	eq(t, []any{msgs[1].(map[string]any)["author"], msgs[1].(map[string]any)["body"]}, []any{"agent", "answer"})
+	eq(t, f.list("--waiting-on", "agent"), []map[string]any(nil))
 }
 
 func TestAgentReplySkipsWhenNothingWaits(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
+	f.agentEnv(script, log, "")
 	out := f.obj(nil, "agent", "reply")
 	eq(t, out["runs"], []any{})
 	eq(t, len(logRuns(t, log)), 0)
 	contains(t, f.ok(nil, "agent", "reply"), "no threads are waiting")
 }
 
-func TestAgentResumesAndAccumulatesCost(t *testing.T) {
+func TestAgentCarriesBriefAndDiscussionBetweenRuns(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
+	f.agentEnv(script, log, "", "FAKE_DISCUSSION=## Decisions")
 	f.newThread("one")
-	f.ok(nil, "agent", "reply")
+	f.ok(in("Mode: explore\nThe brief.\n"), "context", "--set")
+	eq(t, runs(f.obj(nil, "agent", "reply"))[0]["discussion"], true)
+	f.agentEnv(script, log, "")
 	f.newThread("two")
 	res := runs(f.obj(nil, "agent", "reply"))[0]
-	eq(t, []any{res["new_session"], res["total_cost"]}, []any{false, 0.5})
-	all := logRuns(t, log)
-	second := all[len(all)-1]
-	contains(t, second, "--resume\ns1\n")
-	if strings.Contains(second, "no change under review") {
-		t.Fatal("resumed request repeated the bootstrap brief")
+	eq(t, []any{res["total_cost"], res["discussion"]}, []any{0.5, nil})
+	second := logRuns(t, log)[1]
+	if strings.Contains(second, "--resume") {
+		t.Fatal("a run resumed a session")
+	}
+	if strings.Contains(second, "brief is missing") {
+		t.Fatal("an up-to-date brief was rewritten")
+	}
+	contains(t, second, "<brief>\nMode: explore\nThe brief.\n</brief>")
+	contains(t, second, "<discussion>\n## Decisions\n</discussion>")
+	if strings.Contains(second, "\none\n") {
+		t.Fatal("an answered thread was sent again")
 	}
 	eq(t, f.obj(nil, "status")["session"], map[string]any{"id": "s1", "cost": 0.5, "runs": 2})
+
+	f.write("app.py", "changed\n")
+	f.git("commit", "-qam", "move head")
+	f.newThread("three")
+	f.ok(nil, "agent", "reply")
+	contains(t, logRuns(t, log)[2], "brief is missing")
+}
+
+func TestAgentAnswerOnlyReachesGivenThreads(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	a := f.newThread("a")
+	b := f.newThread("b")
+	done := f.newThread("c")
+	f.ok(in("done"), "reply", done, "--as", "agent")
+	answer := fmt.Sprintf("```json\n{\"summary\":\"s\",\"discussion\":null,\"replies\":["+
+		"{\"thread\":%q,\"body\":\"caveat\"},{\"thread\":%q,\"body\":\"polished\"},"+
+		"{\"thread\":%q,\"body\":\"stray\"},{\"thread\":\"zzz\",\"body\":\"x\"}]}\n```", a, a, done)
+	out, _ := json.Marshal(map[string]any{"session_id": "s1", "total_cost_usd": 0.1, "is_error": false, "result": answer})
+	f.agentEnv(script, log, string(out))
+	res := runs(f.obj(nil, "agent", "reply"))[0]
+	eq(t, []any{res["replied"], res["unanswered"]}, []any{[]any{a}, []any{b}})
+	contains(t, f.ok(nil, "agent", "reply"), "unanswered: "+b)
+	var bodies []any
+	for _, m := range f.obj(nil, "show", a)["messages"].([]any) {
+		bodies = append(bodies, m.(map[string]any)["body"])
+	}
+	eq(t, bodies, []any{"a", "caveat", "polished"})
+	eq(t, len(f.obj(nil, "show", done)["messages"].([]any)), 2)
 }
 
 func TestAgentPRMode(t *testing.T) {
@@ -167,24 +214,15 @@ func TestAgentPRMode(t *testing.T) {
 	f.write("app.py", "changed\n")
 	f.git("commit", "-qam", "change")
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
-	eq(t, runs(f.obj(nil, "agent", "review"))[0]["mode"], "pr")
+	f.agentEnv(script, log, `{"session_id":"s1","total_cost_usd":0.25,"is_error":false,"result":"Opened 0 threads."}`)
+	res := runs(f.obj(nil, "agent", "review"))[0]
+	eq(t, []any{res["mode"], res["result"]}, []any{"pr", "Opened 0 threads."})
 	text := readLog(t, log)
 	contains(t, text, "git diff main...HEAD")
 	contains(t, text, "<instructions>\n# revai review")
-}
-
-func TestAgentStartsOverWhenSessionIsGone(t *testing.T) {
-	f := newFixture(t, testRemote)
-	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
-	f.newThread("one")
-	f.ok(nil, "agent", "reply")
-	f.newThread("two")
-	f.agentEnv(script, log, `{"session_id":"s2","total_cost_usd":0.1,"is_error":false,"result":"ok"}`, "FAKE_LOST=1")
-	res := runs(f.obj(nil, "agent", "reply"))[0]
-	eq(t, []any{res["session"], res["new_session"], res["total_cost"]}, []any{"s2", true, 0.1})
-	eq(t, f.obj(nil, "status")["session"], map[string]any{"id": "s2", "cost": 0.1, "runs": 1})
+	if strings.Contains(text, "--json-schema") || strings.Contains(text, "Bash(revai new:*)") {
+		t.Fatal("a review run is held to the reply answer")
+	}
 }
 
 func TestAgentFailures(t *testing.T) {
@@ -196,12 +234,14 @@ func TestAgentFailures(t *testing.T) {
 	eq(t, f.obj(nil, "status")["session"], nil)
 	eq(t, f.obj(nil, "status")["agent"], nil)
 
-	f.newThread("q2")
 	f.agentEnv(script, log, `{"session_id":"s1","total_cost_usd":0.1,"is_error":true,"result":"limit reached"}`)
 	contains(t, f.fails(nil, "agent", "reply"), "limit reached")
 	eq(t, f.obj(nil, "status")["session"].(map[string]any)["id"], "s1")
 
-	f.newThread("q3")
+	f.agentEnv(script, log, `{"session_id":"s2","total_cost_usd":0.1,"is_error":false,"result":"I replied."}`)
+	contains(t, f.fails(nil, "agent", "reply"), "not valid JSON: I replied.")
+	eq(t, len(f.list("--waiting-on", "agent")), 1)
+
 	f.claude = filepath.Join(f.tmp, "missing")
 	contains(t, f.fails(nil, "agent", "reply"), "could not run")
 	contains(t, f.fails(nil, "agent", "frob"), "review, reply, cancel or reset")
@@ -212,33 +252,17 @@ func TestAgentFailures(t *testing.T) {
 func TestAgentReset(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
+	f.agentEnv(script, log, "", "FAKE_DISCUSSION=## Decisions")
+	f.ok(in("Mode: explore\nThe brief.\n"), "context", "--set")
 	f.newThread("one")
 	f.ok(nil, "agent", "reply")
 	f.ok(nil, "agent", "reset")
-	eq(t, f.obj(nil, "status")["session"], nil)
+	eq(t, f.obj(nil, "context")["context"], nil)
 	f.newThread("two")
 	f.ok(nil, "agent", "reply")
-	all := logRuns(t, log)
-	if strings.Contains(all[len(all)-1], "--resume") {
-		t.Fatal("request after reset resumed the old session")
-	}
-}
-
-func TestAgentRequestDuringRunBecomesOneFollowUp(t *testing.T) {
-	f := newFixture(t, testRemote)
-	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut, "FAKE_LATE=1")
-	f.newThread("first")
-	out := f.obj(nil, "agent", "reply")
-	eq(t, len(runs(out)), 2)
-	eq(t, len(logRuns(t, log)), 2)
-	var queued map[string]any
-	if err := json.Unmarshal([]byte(readLog(t, log+".queued")), &queued); err != nil {
-		t.Fatal(err)
-	}
-	eq(t, []any{queued["queued"], queued["runs"]}, []any{true, []any{}})
-	eq(t, f.list("--waiting-on", "agent"), []map[string]any(nil))
+	last := logRuns(t, log)[1]
+	contains(t, last, "brief is missing")
+	contains(t, last, "<discussion>\n(empty")
 }
 
 // startRun runs `revai agent reply` as a separate process with a sleeping
@@ -261,10 +285,10 @@ func startRun(t *testing.T, f *fixture) *exec.Cmd {
 	return nil
 }
 
-func TestAgentRunStateWhileActive(t *testing.T) {
+func TestAgentRefusesBatchWhileRunning(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut, "FAKE_SLEEP=2")
+	f.agentEnv(script, log, "", "FAKE_SLEEP=2")
 	first := f.newThread("first")
 	startRun(t, f)
 
@@ -279,24 +303,17 @@ func TestAgentRunStateWhileActive(t *testing.T) {
 	}
 	eq(t, pending, map[string]any{first: true, second: false})
 
-	out := f.obj(nil, "agent", "reply")
-	eq(t, out["queued"], true)
-	eq(t, f.obj(nil, "status")["agent"].(map[string]any)["next"], "reply")
-	for _, row := range f.list() {
-		eq(t, row["pending"], true)
-	}
-	f.obj(nil, "agent", "review")
-	f.obj(nil, "agent", "reply")
-	eq(t, f.obj(nil, "status")["agent"].(map[string]any)["next"], "review")
+	contains(t, f.fails(nil, "agent", "reply"), "already running")
+	contains(t, f.fails(nil, "agent", "review"), "already running")
+	contains(t, f.fails(nil, "agent", "reset"), "agent is running")
 }
 
 func TestAgentCancel(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut, "FAKE_SLEEP=30")
+	f.agentEnv(script, log, "", "FAKE_SLEEP=30")
 	f.newThread("first")
 	cmd := startRun(t, f)
-	f.obj(nil, "agent", "reply")
 
 	start := time.Now()
 	eq(t, f.obj(nil, "agent", "cancel")["cancelled"].(map[string]any)["request"], "reply")
@@ -317,7 +334,7 @@ func TestAgentCancel(t *testing.T) {
 func TestAgentIgnoresStateOfDeadRun(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
+	f.agentEnv(script, log, "")
 	path := f.obj(nil, "status")["path"].(string)
 	os.MkdirAll(path, 0o755)
 	os.WriteFile(filepath.Join(path, "agent.json"), []byte(`{"pid":1,"request":"reply","threads":["x"],"next":"review"}`), 0o644)
@@ -357,7 +374,7 @@ func TestContext(t *testing.T) {
 func TestAgentHasNoSkillTool(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, okOut)
+	f.agentEnv(script, log, "")
 	f.newThread("q")
 	f.ok(nil, "agent", "reply")
 	text := readLog(t, log)

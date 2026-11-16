@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"syscall"
-	"time"
 
 	"revai/internal/model"
 	"revai/internal/store"
@@ -22,27 +21,16 @@ type State struct {
 	Request   Request  `json:"request"`
 	StartedAt string   `json:"started_at"`
 	Threads   []string `json:"threads"`
-	// Next is the follow-up requested while this run was active.
-	Next      Request `json:"next,omitempty"`
-	Cancelled bool    `json:"cancelled,omitempty"`
+	Cancelled bool     `json:"cancelled,omitempty"`
 }
 
-// Pending reports whether t will be answered by the active run or its
-// follow-up.
+// Pending reports whether the active run will answer t.
 func (s *State) Pending(t model.Thread) bool {
-	if s == nil {
-		return false
-	}
-	if slices.Contains(s.Threads, t.ID) {
-		return true
-	}
-	return s.Next == Reply && t.WaitingOn() == "agent"
+	return s != nil && slices.Contains(s.Threads, t.ID)
 }
 
 // Outcome is what one `revai agent review|reply` invocation did.
 type Outcome struct {
-	// Queued: another run was active and will run this request after it.
-	Queued bool `json:"queued"`
 	// Cancelled: the run was stopped by `revai agent cancel`.
 	Cancelled bool     `json:"cancelled"`
 	Runs      []Result `json:"runs"`
@@ -137,45 +125,20 @@ func waitingOnAgent(r store.Review) ([]string, error) {
 }
 
 // Run asks the review's agent to review the change or reply to every thread
-// waiting on it. When a run is already active, the request is recorded as
-// that run's follow-up and Run returns at once: however many requests arrive
-// during a run, one follow-up run serves them all ("review" outranks
-// "reply"). A reply run with no thread waiting does nothing. A failed or
-// cancelled run drops its follow-up.
+// waiting on it. Only one run is active per review: a request made while one
+// is running is refused, and the developer asks again once it finishes. A
+// reply run with no thread waiting does nothing.
 func Run(r store.Review, req Request, opts Options) (Outcome, error) {
-	var out Outcome
+	out := Outcome{Runs: []Result{}}
 	if err := r.Ensure(); err != nil {
 		return out, err
 	}
-	var lock *os.File
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		var err error
-		if lock, err = tryRunLock(r); err != nil {
-			return out, err
-		}
-		if lock != nil {
-			break
-		}
-		queued := false
-		err = withState(r, func(s *State) *State {
-			if s == nil {
-				return nil
-			}
-			if s.Next != Review {
-				s.Next = req
-			}
-			queued = true
-			return s
-		})
-		if err != nil || queued {
-			out.Queued = queued
-			return out, err
-		}
-		// The active run is finishing; take over once it lets go.
-		if time.Now().After(deadline) {
-			return out, Error{"the agent run lock is held but the run has no state"}
-		}
-		time.Sleep(20 * time.Millisecond)
+	lock, err := tryRunLock(r)
+	if err != nil {
+		return out, err
+	}
+	if lock == nil {
+		return out, Error{"the agent is already running; wait for it to finish or revai agent cancel"}
 	}
 	defer lock.Close()
 
@@ -184,57 +147,41 @@ func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	defer signal.Stop(sigs)
 	opts.Signals = sigs
 
-	for {
-		ids := []string{}
-		if req == Reply {
-			var err error
-			if ids, err = waitingOnAgent(r); err != nil {
-				return out, err
-			}
-		}
-		err := withState(r, func(*State) *State {
-			return &State{PID: os.Getpid(), Request: req, StartedAt: model.Now(), Threads: ids}
-		})
-		if err != nil {
+	ids := []string{}
+	if req == Reply {
+		if ids, err = waitingOnAgent(r); err != nil {
 			return out, err
 		}
-		var runErr error
-		if req == Review || len(ids) > 0 {
-			var res Result
-			res, runErr = runOnce(r, req, opts)
-			if runErr == nil {
-				out.Runs = append(out.Runs, res)
-			}
-		}
-		// Deciding to stop and removing the state happen under one lock, so a
-		// request either lands as this run's follow-up or finds no run.
-		var next Request
-		err = withState(r, func(s *State) *State {
-			if s == nil {
-				return nil
-			}
-			out.Cancelled, next = s.Cancelled, s.Next
-			if out.Cancelled || runErr != nil || next == "" {
-				return nil
-			}
-			s.Next = ""
-			return s
-		})
-		switch {
-		case err != nil:
-			return out, err
-		case out.Cancelled:
-			return out, nil
-		case runErr != nil:
-			return out, runErr
-		case next == "":
+		if len(ids) == 0 {
 			return out, nil
 		}
-		req = next
 	}
+	err = withState(r, func(*State) *State {
+		return &State{PID: os.Getpid(), Request: req, StartedAt: model.Now(), Threads: ids}
+	})
+	if err != nil {
+		return out, err
+	}
+	res, runErr := runOnce(r, req, ids, opts)
+	err = withState(r, func(s *State) *State {
+		if s != nil {
+			out.Cancelled = s.Cancelled
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return out, err
+	case out.Cancelled:
+		return out, nil
+	case runErr != nil:
+		return out, runErr
+	}
+	out.Runs = append(out.Runs, res)
+	return out, nil
 }
 
-// Cancel stops the active run and drops its follow-up.
+// Cancel stops the active run.
 func Cancel(r store.Review) (*State, error) {
 	cur, err := Current(r)
 	if err != nil || cur == nil {
@@ -244,7 +191,7 @@ func Cancel(r store.Review) (*State, error) {
 		if s == nil {
 			return nil
 		}
-		s.Cancelled, s.Next = true, ""
+		s.Cancelled = true
 		return s
 	})
 	if err != nil {
