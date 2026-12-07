@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"revai/internal/model"
+	"github.com/ooshka/tooling/internal/revai/model"
 )
 
 // instructions holds the agent's instructions for each request, given to it

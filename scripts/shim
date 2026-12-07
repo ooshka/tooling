@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Entry point for every tool in this repo. ~/.local/bin/<tool> is a symlink to
+# this script; it builds bin/<tool> from cmd/<tool> whenever any Go source,
+# embedded file or go.mod is newer than the binary, then runs it. Directory
+# mtimes are included so deleted files also trigger a rebuild.
+set -euo pipefail
+repo="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+tool="$(basename "$0")"
+bin="$repo/bin/$tool"
+if [ ! -d "$repo/cmd/$tool" ]; then
+  echo "tooling: no cmd/$tool in $repo" >&2
+  exit 127
+fi
+if [ ! -x "$bin" ] || [ -n "$(find "$repo/cmd" "$repo/internal" "$repo/go.mod" "$repo/go.sum" -newer "$bin" -print -quit 2>/dev/null)" ]; then
+  (cd "$repo" && go build -o "$bin" "./cmd/$tool") >&2
+fi
+exec "$bin" "$@"

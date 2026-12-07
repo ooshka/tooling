@@ -10,8 +10,8 @@ import (
 	"slices"
 	"syscall"
 
-	"revai/internal/model"
-	"revai/internal/store"
+	"github.com/ooshka/tooling/internal/revai/model"
+	"github.com/ooshka/tooling/internal/revai/store"
 )
 
 // State describes the active run of a review's agent. It lives in the

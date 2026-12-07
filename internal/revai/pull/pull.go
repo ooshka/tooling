@@ -8,9 +8,9 @@ import (
 	"sort"
 	"strconv"
 
-	"revai/internal/bitbucket"
-	"revai/internal/model"
-	"revai/internal/store"
+	"github.com/ooshka/tooling/internal/revai/bitbucket"
+	"github.com/ooshka/tooling/internal/revai/model"
+	"github.com/ooshka/tooling/internal/revai/store"
 )
 
 type Report struct {

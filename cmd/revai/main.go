@@ -4,7 +4,7 @@ package main
 import (
 	"os"
 
-	"revai/internal/cli"
+	"github.com/ooshka/tooling/internal/revai/cli"
 )
 
 func main() {

@@ -13,11 +13,11 @@ import (
 	"strconv"
 	"strings"
 
-	"revai/internal/agent"
-	"revai/internal/gitx"
-	"revai/internal/model"
-	"revai/internal/reanchor"
-	"revai/internal/store"
+	"github.com/ooshka/tooling/internal/revai/agent"
+	"github.com/ooshka/tooling/internal/revai/gitx"
+	"github.com/ooshka/tooling/internal/revai/model"
+	"github.com/ooshka/tooling/internal/revai/reanchor"
+	"github.com/ooshka/tooling/internal/revai/store"
 )
 
 // Env is everything a command reads from or writes to its surroundings.

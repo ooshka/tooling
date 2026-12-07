@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	revaiBin = filepath.Join(dir, "revai")
-	if out, err := exec.Command("go", "build", "-o", revaiBin, "../../cmd/revai").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", revaiBin, "github.com/ooshka/tooling/cmd/revai").CombinedOutput(); err != nil {
 		panic(fmt.Sprintf("building revai: %v\n%s", err, out))
 	}
 	code := m.Run()

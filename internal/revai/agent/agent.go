@@ -15,9 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"revai/internal/gitx"
-	"revai/internal/model"
-	"revai/internal/store"
+	"github.com/ooshka/tooling/internal/revai/gitx"
+	"github.com/ooshka/tooling/internal/revai/model"
+	"github.com/ooshka/tooling/internal/revai/store"
 )
 
 // EnvAgent is set in the agent's environment; the CLI refuses developer-only

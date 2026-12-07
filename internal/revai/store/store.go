@@ -13,8 +13,8 @@ import (
 	"strings"
 	"syscall"
 
-	"revai/internal/gitx"
-	"revai/internal/model"
+	"github.com/ooshka/tooling/internal/revai/gitx"
+	"github.com/ooshka/tooling/internal/revai/model"
 )
 
 type Error struct{ Msg string }
