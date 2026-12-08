@@ -3,15 +3,11 @@
 package todo
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -28,7 +24,6 @@ type Item struct {
 	ID          int      `json:"id"`
 	Title       string   `json:"title"`
 	Priority    string   `json:"priority"`
-	Area        *string  `json:"area"`
 	Links       []string `json:"links"`
 	Notes       []Note   `json:"notes"`
 	Created     string   `json:"created"`
@@ -223,36 +218,4 @@ func (db *DB) Reopen(id int) (*Item, error) {
 		}
 	}
 	return nil, fmt.Errorf("no archived item with id %d", id)
-}
-
-// Area is one focus area of the org knowledge graph.
-type Area struct {
-	Slug  string `json:"slug"`
-	Title string `json:"title"`
-}
-
-var titleLine = regexp.MustCompile(`^title:\s*(.+)$`)
-
-// LoadAreas reads area slugs and titles from the *.md nodes in dir. A missing
-// dir yields no areas, which disables area validation.
-func LoadAreas(dir string) []Area {
-	paths, _ := filepath.Glob(filepath.Join(dir, "*.md"))
-	sort.Strings(paths)
-	var out []Area
-	for _, p := range paths {
-		slug := strings.TrimSuffix(filepath.Base(p), ".md")
-		a := Area{Slug: slug, Title: slug}
-		if f, err := os.Open(p); err == nil {
-			sc := bufio.NewScanner(f)
-			for sc.Scan() {
-				if m := titleLine.FindStringSubmatch(sc.Text()); m != nil {
-					a.Title = strings.TrimSpace(m[1])
-					break
-				}
-			}
-			f.Close()
-		}
-		out = append(out, a)
-	}
-	return out
 }

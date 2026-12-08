@@ -10,28 +10,20 @@ import (
 )
 
 type harness struct {
-	t        *testing.T
-	file     string
-	areasDir string
+	t    *testing.T
+	file string
 }
 
 func newHarness(t *testing.T) *harness {
-	dir := t.TempDir()
-	areas := filepath.Join(dir, "areas")
-	os.MkdirAll(areas, 0o755)
-	os.WriteFile(filepath.Join(areas, "ci-platform.md"), []byte("---\ntype: area\ntitle: CI Platform\n---\n"), 0o644)
-	return &harness{t: t, file: filepath.Join(dir, "todo.json"), areasDir: areas}
+	return &harness{t: t, file: filepath.Join(t.TempDir(), "todo.json")}
 }
 
 func (h *harness) run(args ...string) (string, string, int) {
 	var out, errOut bytes.Buffer
 	env := Env{
 		Getenv: func(k string) string {
-			switch k {
-			case "TODO_FILE":
+			if k == "TODO_FILE" {
 				return h.file
-			case "TODO_AREAS_DIR":
-				return h.areasDir
 			}
 			return ""
 		},
@@ -152,9 +144,9 @@ func TestArchiveAndReopen(t *testing.T) {
 	}
 }
 
-func TestListLimitSnoozeAndArea(t *testing.T) {
+func TestListLimitAndSnooze(t *testing.T) {
 	h := newHarness(t)
-	h.ok("add", "a", "--area", "ci-platform")
+	h.ok("add", "a")
 	h.ok("add", "b")
 	h.ok("add", "c")
 	h.ok("snooze", "2", "2999-01-01")
@@ -162,17 +154,11 @@ func TestListLimitSnoozeAndArea(t *testing.T) {
 	if !strings.Contains(out, "── P2 (2) ") || !strings.Contains(out, "(1 more not shown; 1 snoozed; use list --all)") {
 		t.Fatalf("list = %q", out)
 	}
-	if out := h.ok("list", "--area", "ci-platform"); !strings.Contains(out, "a  [ci-platform]") || strings.Contains(out, "  3  c") {
-		t.Fatalf("area list = %q", out)
-	}
 	if out := h.ok("list", "--all"); !strings.Contains(out, "⏸ snoozed until 2999-01-01") {
 		t.Fatalf("list --all = %q", out)
 	}
 	h.ok("snooze", "2", "none")
 	h.wantOrder(1, 2, 3)
-	if _, errOut, code := h.run("add", "x", "--area", "nope"); code != 1 || !strings.Contains(errOut, "ci-platform") {
-		t.Fatalf("unknown area: exit %d, %q", code, errOut)
-	}
 }
 
 func TestNoteAndFormat(t *testing.T) {

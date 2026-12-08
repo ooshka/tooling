@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,21 +14,19 @@ import (
 
 const usage = `usage: todo [command] [args]
 
-  list [--limit N] [--all] [--area SLUG] [--json]   summary by bucket (default command)
-  add TITLE [--priority p1|p2|p3] [--top] [--area SLUG] [--link URL]...
-  edit ID [--title T] [--priority P] [--area SLUG|none] [--add-link URL]...
+  list [--limit N] [--all] [--json]   summary by bucket (default command)
+  add TITLE [--priority p1|p2|p3] [--top] [--link URL]...
+  edit ID [--title T] [--priority P] [--add-link URL]...
   move ID (--top|--bottom|--to N|--before ID|--after ID) [--priority P]
   note ID TEXT
   snooze ID YYYY-MM-DD|none
   done ID
   drop ID [--reason R]
   reopen ID
-  archive [--since YYYY-MM-DD] [--status done|dropped] [--area SLUG] [--json]
+  archive [--since YYYY-MM-DD] [--status done|dropped] [--json]
   show ID [--json]
-  areas [--json]
 
 Data: $TODO_FILE, default ~/.local/share/todo/todo.json.
-Areas: *.md nodes in $TODO_AREAS_DIR, default ~/projects/org/graph/areas.
 `
 
 // Env is what the CLI reads from its process.
@@ -60,17 +57,12 @@ func Main(args []string, env Env) int {
 }
 
 type app struct {
-	store    Store
-	areasDir string
-	out      io.Writer
+	store Store
+	out   io.Writer
 }
 
 func run(args []string, env Env) error {
-	areasDir := env.Getenv("TODO_AREAS_DIR")
-	if areasDir == "" {
-		areasDir = filepath.Join(env.Getenv("HOME"), "projects", "org", "graph", "areas")
-	}
-	a := app{store: Store{Path: DefaultPath(env.Getenv)}, areasDir: areasDir, out: env.Stdout}
+	a := app{store: Store{Path: DefaultPath(env.Getenv)}, out: env.Stdout}
 	cmd := "list"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd, args = args[0], args[1:]
@@ -78,7 +70,7 @@ func run(args []string, env Env) error {
 	handlers := map[string]func([]string) error{
 		"list": a.list, "add": a.add, "edit": a.edit, "move": a.move,
 		"note": a.note, "snooze": a.snooze, "done": a.done, "drop": a.drop,
-		"reopen": a.reopen, "archive": a.archive, "show": a.show, "areas": a.areas,
+		"reopen": a.reopen, "archive": a.archive, "show": a.show,
 	}
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		fmt.Fprint(env.Stdout, usage)
@@ -193,24 +185,6 @@ func parseDate(s string) (*string, error) {
 	return &s, nil
 }
 
-func (a app) checkArea(s string) (*string, error) {
-	if s == "" || s == "none" {
-		return nil, nil
-	}
-	known := LoadAreas(a.areasDir)
-	if len(known) == 0 {
-		return &s, nil
-	}
-	var slugs []string
-	for _, k := range known {
-		if k.Slug == s {
-			return &s, nil
-		}
-		slugs = append(slugs, k.Slug)
-	}
-	return nil, fmt.Errorf("unknown area %q; known areas: %s", s, strings.Join(slugs, ", "))
-}
-
 func (a app) writeJSON(v any) error {
 	enc := json.NewEncoder(a.out)
 	enc.SetIndent("", "  ")
@@ -231,7 +205,7 @@ type bucketView struct {
 }
 
 func (a app) list(args []string) error {
-	p, err := parseWith(args, flagSpec{bools: []string{"all", "json"}, values: []string{"limit", "area"}}, 0, "no arguments")
+	p, err := parseWith(args, flagSpec{bools: []string{"all", "json"}, values: []string{"limit"}}, 0, "no arguments")
 	if err != nil {
 		return err
 	}
@@ -242,14 +216,13 @@ func (a app) list(args []string) error {
 		}
 	}
 	all := p.bools["all"]
-	area, _ := p.val("area")
 	return a.store.With(func(db *DB) (bool, error) {
 		var views []bucketView
 		res := ListResult{Items: []*Item{}}
 		for _, prio := range Priorities {
 			var items []*Item
 			for _, it := range db.Bucket(prio) {
-				if (all || !it.Snoozed()) && (area == "" || (it.Area != nil && *it.Area == area)) {
+				if all || !it.Snoozed() {
 					items = append(items, it)
 				}
 			}
@@ -306,7 +279,7 @@ func (a app) report(label string, it *Item) {
 }
 
 func (a app) add(args []string) error {
-	p, err := parseWith(args, flagSpec{bools: []string{"top"}, values: []string{"priority", "area"}, multi: []string{"link"}}, 1, "TITLE")
+	p, err := parseWith(args, flagSpec{bools: []string{"top"}, values: []string{"priority"}, multi: []string{"link"}}, 1, "TITLE")
 	if err != nil {
 		return err
 	}
@@ -316,17 +289,11 @@ func (a app) add(args []string) error {
 			return err
 		}
 	}
-	areaFlag, _ := p.val("area")
-	area, err := a.checkArea(areaFlag)
-	if err != nil {
-		return err
-	}
 	return a.store.With(func(db *DB) (bool, error) {
 		it := &Item{
 			ID:       db.NextID,
 			Title:    p.pos[0],
 			Priority: prio,
-			Area:     area,
 			Links:    append([]string{}, p.vals["link"]...),
 			Notes:    []Note{},
 			Created:  time.Now().Format("2006-01-02T15:04:05"),
@@ -343,7 +310,7 @@ func (a app) add(args []string) error {
 }
 
 func (a app) edit(args []string) error {
-	p, err := parseWith(args, flagSpec{values: []string{"title", "priority", "area"}, multi: []string{"add-link"}}, 1, "ID")
+	p, err := parseWith(args, flagSpec{values: []string{"title", "priority"}, multi: []string{"add-link"}}, 1, "ID")
 	if err != nil {
 		return err
 	}
@@ -357,11 +324,6 @@ func (a app) edit(args []string) error {
 			return err
 		}
 	}
-	areaFlag, setArea := p.val("area")
-	area, err := a.checkArea(areaFlag)
-	if err != nil {
-		return err
-	}
 	return a.store.With(func(db *DB) (bool, error) {
 		it, err := db.Find(id)
 		if err != nil {
@@ -373,9 +335,6 @@ func (a app) edit(args []string) error {
 		if setPrio && prio != it.Priority {
 			it.Priority = prio
 			db.Place(it, -1)
-		}
-		if setArea {
-			it.Area = area
 		}
 		it.Links = append(it.Links, p.vals["add-link"]...)
 		a.report("Updated", it)
@@ -560,7 +519,7 @@ func (a app) reopen(args []string) error {
 }
 
 func (a app) archive(args []string) error {
-	p, err := parseWith(args, flagSpec{bools: []string{"json"}, values: []string{"since", "status", "area"}}, 0, "no arguments")
+	p, err := parseWith(args, flagSpec{bools: []string{"json"}, values: []string{"since", "status"}}, 0, "no arguments")
 	if err != nil {
 		return err
 	}
@@ -572,12 +531,10 @@ func (a app) archive(args []string) error {
 	if status != "" && status != "done" && status != "dropped" {
 		return usageError{fmt.Sprintf("--status must be done or dropped, got %q", status)}
 	}
-	area, _ := p.val("area")
 	return a.store.With(func(db *DB) (bool, error) {
 		items := []*Item{}
 		for _, it := range db.Archive {
-			if (since == "" || it.Closed >= since) && (status == "" || it.Status == status) &&
-				(area == "" || (it.Area != nil && *it.Area == area)) {
+			if (since == "" || it.Closed >= since) && (status == "" || it.Status == status) {
 				items = append(items, it)
 			}
 		}
@@ -618,27 +575,6 @@ func (a app) show(args []string) error {
 	})
 }
 
-func (a app) areas(args []string) error {
-	p, err := parseWith(args, flagSpec{bools: []string{"json"}}, 0, "no arguments")
-	if err != nil {
-		return err
-	}
-	known := LoadAreas(a.areasDir)
-	if p.bools["json"] {
-		if known == nil {
-			known = []Area{}
-		}
-		return a.writeJSON(known)
-	}
-	if len(known) == 0 {
-		fmt.Fprintf(a.out, "No org areas found at %s\n", a.areasDir)
-	}
-	for _, k := range known {
-		fmt.Fprintf(a.out, "%s: %s\n", k.Slug, k.Title)
-	}
-	return nil
-}
-
 const ruleWidth = 60
 
 func heading(label string, count int) string {
@@ -651,9 +587,6 @@ func Format(it *Item) string {
 	const prefix = "  "
 	ident := fmt.Sprintf("%3d", it.ID)
 	head := prefix + ident + "  " + it.Title
-	if it.Area != nil {
-		head += "  [" + *it.Area + "]"
-	}
 	lines := []string{head}
 	pad := strings.Repeat(" ", len(prefix)+len(ident)+2)
 	if it.Snoozed() {
