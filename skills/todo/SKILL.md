@@ -42,8 +42,11 @@ from today's date in context, and say which date you used.
 
 ### Identifying items
 
-Items are referred to only by their permanent id, the number shown at the start of
-each summary line; the summary has no separate rank.
+Items are referred to only by their id, the number shown at the start of each
+summary line; the summary has no separate rank. A new or reopened item takes the
+smallest id no active item holds, so ids are reused once items are closed. An
+archived item keeps its last id; `show` and `reopen` on a shared id act on the
+active item, then the most recently closed archived one.
 - A bare number ("move 4 above 2", "3 to p3", "done 7") or `#7` is an id.
 - A description ("the nexus one") is matched against titles; if more than one item
   could match, ask instead of guessing.

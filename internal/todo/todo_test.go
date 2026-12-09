@@ -144,6 +144,27 @@ func TestArchiveAndReopen(t *testing.T) {
 	}
 }
 
+func TestIDReuse(t *testing.T) {
+	h := newHarness(t)
+	h.ok("add", "a")
+	h.ok("add", "b")
+	h.ok("add", "c")
+	h.ok("done", "2")
+	h.ok("add", "d")
+	h.wantOrder(1, 3, 2)
+	if out := h.ok("show", "2"); !strings.Contains(out, "d") {
+		t.Fatalf("show = %q", out)
+	}
+	h.ok("done", "1")
+	h.ok("reopen", "2")
+	h.wantOrder(3, 2, 1)
+	var it Item
+	json.Unmarshal([]byte(h.ok("show", "1", "--json")), &it)
+	if it.Title != "b" {
+		t.Fatalf("reopened item = %+v, want b under id 1", it)
+	}
+}
+
 func TestListLimitAndSnooze(t *testing.T) {
 	h := newHarness(t)
 	h.ok("add", "a")
@@ -180,7 +201,7 @@ func TestReadsExistingFileFormat(t *testing.T) {
 	  "created": "2026-12-01T00:00:00", "status": "done", "closed": "2026-12-02"}]}`
 	os.WriteFile(h.file, []byte(data), 0o644)
 	h.ok("add", "new")
-	h.wantOrder(2, 3)
+	h.wantOrder(2, 1)
 	if out := h.ok("archive", "--since", "2026-12-01"); !strings.Contains(out, "✓ done 2026-12-02") {
 		t.Fatalf("archive = %q", out)
 	}

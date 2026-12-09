@@ -291,14 +291,13 @@ func (a app) add(args []string) error {
 	}
 	return a.store.With(func(db *DB) (bool, error) {
 		it := &Item{
-			ID:       db.NextID,
+			ID:       db.FreeID(),
 			Title:    p.pos[0],
 			Priority: prio,
 			Links:    append([]string{}, p.vals["link"]...),
 			Notes:    []Note{},
 			Created:  time.Now().Format("2006-01-02T15:04:05"),
 		}
-		db.NextID++
 		index := -1
 		if p.bools["top"] {
 			index = 0
@@ -562,16 +561,17 @@ func (a app) show(args []string) error {
 		return err
 	}
 	return a.store.With(func(db *DB) (bool, error) {
-		for _, it := range append(append([]*Item{}, db.Items...), db.Archive...) {
-			if it.ID == id {
-				if p.bools["json"] {
-					return false, a.writeJSON(it)
-				}
-				fmt.Fprintf(a.out, "%s | %s\n", it.Priority, Format(it))
-				return false, nil
+		it, err := db.Find(id)
+		if err != nil {
+			if it, err = db.FindArchived(id); err != nil {
+				return false, fmt.Errorf("no item with id %d", id)
 			}
 		}
-		return false, fmt.Errorf("no item with id %d", id)
+		if p.bools["json"] {
+			return false, a.writeJSON(it)
+		}
+		fmt.Fprintf(a.out, "%s | %s\n", it.Priority, Format(it))
+		return false, nil
 	})
 }
 

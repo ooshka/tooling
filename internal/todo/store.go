@@ -34,8 +34,9 @@ type Item struct {
 }
 
 // DB is the whole store. The order of Items is the order within each bucket.
+// Active ids are unique; an archived item keeps the id it had when closed, so
+// several archived items may share one.
 type DB struct {
-	NextID  int     `json:"next_id"`
 	Items   []*Item `json:"items"`
 	Archive []*Item `json:"archive"`
 }
@@ -103,7 +104,7 @@ func (s Store) With(fn func(db *DB) (changed bool, err error)) error {
 func (s Store) load() (*DB, error) {
 	data, err := os.ReadFile(s.Path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &DB{NextID: 1, Items: []*Item{}, Archive: []*Item{}}, nil
+		return &DB{Items: []*Item{}, Archive: []*Item{}}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -139,6 +140,29 @@ func (s Store) save(db *DB) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), s.Path)
+}
+
+// FreeID returns the smallest positive id no active item holds.
+func (db *DB) FreeID() int {
+	used := make(map[int]bool, len(db.Items))
+	for _, it := range db.Items {
+		used[it.ID] = true
+	}
+	id := 1
+	for used[id] {
+		id++
+	}
+	return id
+}
+
+// FindArchived returns the most recently closed archived item with the given id.
+func (db *DB) FindArchived(id int) (*Item, error) {
+	for i := len(db.Archive) - 1; i >= 0; i-- {
+		if db.Archive[i].ID == id {
+			return db.Archive[i], nil
+		}
+	}
+	return nil, fmt.Errorf("no archived item with id %d", id)
 }
 
 // Find returns the active item with the given id.
@@ -207,15 +231,17 @@ func (db *DB) Close(it *Item, status, reason string) {
 	db.Archive = append(db.Archive, it)
 }
 
-// Reopen moves an archived item back to the end of its bucket.
+// Reopen moves the most recently closed archived item with the given id back
+// to the end of its bucket under the smallest free id.
 func (db *DB) Reopen(id int) (*Item, error) {
-	for i, it := range db.Archive {
-		if it.ID == id {
-			db.Archive = append(db.Archive[:i], db.Archive[i+1:]...)
-			it.Status, it.Closed, it.Reason = "", "", ""
-			db.Place(it, -1)
-			return it, nil
-		}
+	it, err := db.FindArchived(id)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("no archived item with id %d", id)
+	i := indexOf(db.Archive, it)
+	db.Archive = append(db.Archive[:i], db.Archive[i+1:]...)
+	it.Status, it.Closed, it.Reason = "", "", ""
+	it.ID = db.FreeID()
+	db.Place(it, -1)
+	return it, nil
 }
