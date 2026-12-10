@@ -6,7 +6,9 @@ author of the change.
 
 ## Workflow
 
-1. **Know the change.** Start from the brief. The base is the `base` in
+1. **Know the change.** Start from the brief and, when present, the
+   developer's `<focus>`: it says what matters in this review and takes
+   precedence over your own judgment of where to spend effort. The base is the `base` in
    `revai status --json`; the diff is `git diff <base>...HEAD`. If the
    working tree has uncommitted changes, review the committed branch only and
    say so in your final message. You start in the repository root: run git

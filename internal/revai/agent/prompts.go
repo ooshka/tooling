@@ -61,6 +61,8 @@ type Input struct {
 	Mode, Base string
 	Repo       string
 	Brief      string
+	// Focus is the developer's direction for the review, if any.
+	Focus string
 	// BriefStale: the brief is missing or predates HEAD, so the agent
 	// rewrites it first.
 	BriefStale bool
@@ -88,6 +90,10 @@ func Prompt(in Input) string {
 		b.WriteString("\n" + fmt.Sprintf(brief, in.Base))
 	} else {
 		b.WriteString("\n<brief>\n" + strings.TrimRight(in.Brief, "\n") + "\n</brief>\n")
+	}
+
+	if focus := strings.TrimSpace(in.Focus); focus != "" {
+		b.WriteString("\n<focus>\n" + focus + "\n</focus>\n")
 	}
 
 	discussion := strings.TrimRight(in.Discussion, "\n")

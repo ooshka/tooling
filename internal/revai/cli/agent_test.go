@@ -382,3 +382,25 @@ func TestAgentHasNoSkillTool(t *testing.T) {
 		t.Fatal("the agent is allowed the Skill tool")
 	}
 }
+
+func TestFocus(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	f.agentEnv(script, log, "")
+	eq(t, f.obj(nil, "focus")["focus"], nil)
+	f.ok(in("The Gradle build changes.\n\n"), "focus", "--set")
+	eq(t, f.ok(nil, "focus"), "The Gradle build changes.\n")
+	contains(t, f.fails(in(" "), "focus", "--set"), "empty focus")
+
+	f.newThread("one")
+	f.ok(nil, "agent", "reply")
+	contains(t, logRuns(t, log)[0], "<focus>\nThe Gradle build changes.\n</focus>")
+
+	f.ok(nil, "agent", "reset")
+	eq(t, f.ok(nil, "focus"), "The Gradle build changes.\n")
+	f.ok(nil, "focus", "--clear")
+	eq(t, f.obj(nil, "focus")["focus"], nil)
+
+	f.agent = true
+	contains(t, f.fails(nil, "focus"), "not available to the review agent")
+}

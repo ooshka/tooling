@@ -50,7 +50,7 @@ var isolation = []string{
 
 // DisallowedTools backs up the CLI's own refusal of developer-only commands.
 var DisallowedTools = []string{
-	"Bash(revai agent:*)", "Bash(revai post:*)", "Bash(revai resolve:*)", "Bash(revai reopen:*)",
+	"Bash(revai agent:*)", "Bash(revai focus:*)", "Bash(revai post:*)", "Bash(revai resolve:*)", "Bash(revai reopen:*)",
 }
 
 // replyDisallowed keeps a reply run from writing threads: its replies come
@@ -135,8 +135,12 @@ func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, e
 	if err != nil {
 		return res, err
 	}
+	focus, err := r.Focus()
+	if err != nil {
+		return res, err
+	}
 	head := gitx.HeadSHA(r.RepoRoot)
-	in := Input{Request: req, Mode: mode, Base: base, Repo: r.RepoRoot, Brief: brief, Discussion: discussion,
+	in := Input{Request: req, Mode: mode, Base: base, Repo: r.RepoRoot, Brief: brief, Focus: focus, Discussion: discussion,
 		BriefStale: brief == "" || meta.Head == nil || head == nil || *meta.Head != *head}
 	for _, id := range ids {
 		t, err := r.Load(id)

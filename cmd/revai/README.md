@@ -147,6 +147,7 @@ revai read THREAD                              mark seen (replying as dev does t
 revai sync [--local]                           re-place local threads and pull the PR
 revai post [--dry-run]                         post queued and failed sends
 revai context [--set]                          the agent's brief (stdin with --set)
+revai focus [--set|--clear]                    your direction for the agent, in every prompt (stdin with --set)
 revai agent review|reply|cancel|reset          run or stop the agent; reset forgets
                                                its brief and discussion
 revai clear [--yes]                            delete the review; asks unless --yes

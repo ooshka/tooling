@@ -181,6 +181,32 @@ func (r Review) SetContext(text string) error {
 	return writeFile(r.ContextPath(), []byte(text))
 }
 
+func (r Review) FocusPath() string { return filepath.Join(r.Path, "focus.md") }
+
+// Focus is the developer's direction for the agent: what to concentrate on
+// or leave out. It is "" when there is none.
+func (r Review) Focus() (string, error) {
+	data, err := os.ReadFile(r.FocusPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// SetFocus replaces the focus; an empty text removes it.
+func (r Review) SetFocus(text string) error {
+	if strings.TrimSpace(text) == "" {
+		if err := os.Remove(r.FocusPath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := r.Ensure(); err != nil {
+		return err
+	}
+	return writeFile(r.FocusPath(), []byte(text))
+}
+
 func (r Review) DiscussionPath() string { return filepath.Join(r.Path, "discussion.md") }
 
 // Discussion is the agent's running record of what the review has

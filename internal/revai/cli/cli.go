@@ -112,6 +112,7 @@ func commands() []command {
 		{"read", "mark THREAD read", nil, cmdRead, true},
 		{"sync", "pull the PR's comments and re-place local threads", []flagSpec{{name: "local"}}, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
+		{"focus", "print the developer's focus for the agent; --set replaces it from stdin, --clear removes it", []flagSpec{{name: "set"}, {name: "clear"}}, cmdFocus, true},
 		{"agent", "agent review|reply|cancel|reset: run or stop the review agent, or forget its brief and discussion", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
@@ -718,6 +719,43 @@ func cmdContext(c *ctx) error {
 		data = text
 	}
 	return c.emit(map[string]any{"context": data}, strings.TrimRight(text, "\n"))
+}
+
+func cmdFocus(c *ctx) error {
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	switch {
+	case c.args.has("set") && c.args.has("clear"):
+		return usageError{"--set and --clear are exclusive"}
+	case c.args.has("clear"):
+		if err := r.SetFocus(""); err != nil {
+			return err
+		}
+		return c.emit(map[string]any{"focus": nil}, "cleared the focus")
+	case c.args.has("set"):
+		body, err := c.body()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(body) == "" {
+			return errorf("empty focus; use --clear to remove it")
+		}
+		if err := r.SetFocus(strings.TrimRight(body, "\n") + "\n"); err != nil {
+			return err
+		}
+		return c.emit(map[string]any{"path": r.FocusPath()}, "")
+	}
+	text, err := r.Focus()
+	if err != nil {
+		return err
+	}
+	var data any
+	if text != "" {
+		data = text
+	}
+	return c.emit(map[string]any{"focus": data}, strings.TrimRight(text, "\n"))
 }
 
 func cmdAgent(c *ctx) error {
