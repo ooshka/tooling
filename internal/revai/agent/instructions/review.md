@@ -9,7 +9,9 @@ author of the change.
 1. **Know the change.** Start from the brief. The base is the `base` in
    `revai status --json`; the diff is `git diff <base>...HEAD`. If the
    working tree has uncommitted changes, review the committed branch only and
-   say so in your final message.
+   say so in your final message. You start in the repository root: run git
+   there as plain `git <command>`, with the base sha written out, and without
+   `cd`, `git -C` or shell variables, which the permission rules refuse.
 2. **Know what is already raised.** Read every thread, resolved ones included
    (`revai show --all`), and the discussion record. Do not open a thread for
    an issue that a remote thread (messages from `remote:<user>`) or a

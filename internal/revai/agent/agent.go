@@ -35,6 +35,7 @@ var AllowedTools = []string{
 	"Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git status:*)",
 	"Bash(git rev-parse:*)", "Bash(git merge-base:*)", "Bash(git cat-file:*)",
 	"Bash(git ls-files:*)", "Bash(git blame:*)", "Bash(git rev-list:*)",
+	"Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)",
 }
 
 // isolation keeps the developer's own Claude Code setup (settings, MCP
