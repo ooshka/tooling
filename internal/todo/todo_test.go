@@ -172,7 +172,7 @@ func TestListLimitAndSnooze(t *testing.T) {
 	h.ok("add", "c")
 	h.ok("snooze", "2", "2999-01-01")
 	out := h.ok("list", "--limit", "1")
-	if !strings.Contains(out, "── P2 (2) ") || !strings.Contains(out, "(1 more not shown; 1 snoozed; use list --all)") {
+	if !strings.Contains(out, "── P2 ") || !strings.Contains(out, "(1 more not shown; 1 snoozed; use list --all)") {
 		t.Fatalf("list = %q", out)
 	}
 	if out := h.ok("list", "--all"); !strings.Contains(out, "⏸ snoozed until 2999-01-01") {

@@ -200,7 +200,6 @@ type ListResult struct {
 
 type bucketView struct {
 	priority string
-	total    int
 	visible  []*Item
 }
 
@@ -231,7 +230,7 @@ func (a app) list(args []string) error {
 				room = max(min(limit-len(res.Items), len(items)), 0)
 			}
 			res.Hidden += len(items) - room
-			views = append(views, bucketView{prio, len(items), items[:room]})
+			views = append(views, bucketView{prio, items[:room]})
 			res.Items = append(res.Items, items[:room]...)
 		}
 		if !all {
@@ -249,7 +248,7 @@ func (a app) list(args []string) error {
 			if len(v.visible) == 0 {
 				continue
 			}
-			rows := []string{heading(strings.ToUpper(v.priority), v.total)}
+			rows := []string{heading(strings.ToUpper(v.priority))}
 			for _, it := range v.visible {
 				rows = append(rows, Format(it))
 			}
@@ -577,8 +576,8 @@ func (a app) show(args []string) error {
 
 const ruleWidth = 60
 
-func heading(label string, count int) string {
-	text := fmt.Sprintf("── %s (%d) ", label, count)
+func heading(label string) string {
+	text := "── " + label + " "
 	return text + strings.Repeat("─", max(ruleWidth-utf8.RuneCountInString(text), 0))
 }
 
