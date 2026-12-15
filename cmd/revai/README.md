@@ -274,7 +274,10 @@ Sync runs only on request, never on a schedule.
 - The timeline and the preview (`<leader>mk`) open at the first unread
   message, or at the end, and re-render when the thread changes, so agent
   replies appear in place.
-- The agent runs only on request: `<leader>ms` asks it to answer every
+- `<leader>my` queues the last message of the thread in the preview or thread
+  window, as a reply of `!` does. It refuses a message that is already queued
+  or on the PR, or that arrived after the thread was drawn.
+- The agent runs only on request: `<leader>ma` asks it to answer every
   thread waiting on it, as one batch, and `<leader>mr` to review the change.
 - `<leader>mp` (`:ReviewPost`) shows how many sends are queued, asks for
   confirmation, then runs `revai post`. `<leader>mi` shows the queued count.
