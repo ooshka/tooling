@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -59,6 +60,24 @@ type Thread struct {
 	Messages []Message `json:"messages"`
 	// ReadThrough is the id of the last message the developer has seen.
 	ReadThrough string `json:"read_through,omitempty"`
+	// From is the thread the developer asked to split this one out of.
+	From string `json:"from,omitempty"`
+}
+
+// Location is where the thread is anchored, for people to read.
+func (t Thread) Location() string {
+	a := t.Anchor
+	if a == nil {
+		return "(general)"
+	}
+	loc := fmt.Sprintf("%s:%d", a.Path, a.Start)
+	if a.End != a.Start {
+		loc += fmt.Sprintf("-%d", a.End)
+	}
+	if a.Side == "old" {
+		loc += " (old)"
+	}
+	return loc
 }
 
 // Unread reports whether anyone but the developer wrote after the last

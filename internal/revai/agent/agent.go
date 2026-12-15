@@ -18,6 +18,7 @@ import (
 	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
 	"github.com/ooshka/tooling/internal/revai/store"
+	"github.com/ooshka/tooling/internal/revai/threads"
 )
 
 // EnvAgent is set in the agent's environment; the CLI refuses developer-only
@@ -85,6 +86,8 @@ type Result struct {
 	// it was given and left waiting.
 	Replied    []string `json:"replied,omitempty"`
 	Unanswered []string `json:"unanswered,omitempty"`
+	// Opened lists the threads a reply run split out of the ones it answered.
+	Opened []string `json:"opened,omitempty"`
 	// Discussion: the run rewrote the discussion record.
 	Discussion bool `json:"discussion,omitempty"`
 }
@@ -178,8 +181,51 @@ func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, e
 	return res, r.SaveMeta(meta)
 }
 
-// apply records a reply run's answer: each reply to a thread the run was
-// given and that still waits on the agent, then the discussion record.
+// split opens the new threads asked for in thread id and returns the note
+// that lists them there. A thread that cannot be opened has its text kept in
+// the note.
+func split(r store.Review, id string, asked []NewThread, res *Result) (string, error) {
+	var opened, failed []string
+	for _, n := range asked {
+		t, err := newThread(r, n)
+		if err != nil {
+			where := "as a general comment"
+			if n.Path != "" {
+				where = "at " + n.Path + ":" + n.Lines
+			}
+			failed = append(failed, fmt.Sprintf("Could not open a thread %s (%v). Its text:\n\n%s", where, err, n.Body))
+			continue
+		}
+		if t, err = threads.Open(r, t); err != nil {
+			return "", err
+		}
+		res.Opened = append(res.Opened, t.ID)
+		opened = append(opened, fmt.Sprintf("- %s · %s", t.ID, t.Location()))
+	}
+	var parts []string
+	if len(opened) > 0 {
+		parts = append(parts, "Opened from this thread:\n\n"+strings.Join(opened, "\n"))
+	}
+	return strings.Join(append(parts, failed...), "\n\n"), nil
+}
+
+func newThread(r store.Review, n NewThread) (model.Thread, error) {
+	t := model.Thread{Origin: "agent", From: n.From}
+	m, err := model.MakeMessage("agent", n.Body, nil)
+	if err != nil {
+		return t, err
+	}
+	t.Messages = []model.Message{m}
+	if n.Path != "" {
+		t.Anchor, err = threads.NewAnchor(r, r.RepoRoot, n.Path, "new", n.Lines)
+	}
+	return t, err
+}
+
+// apply records a reply run's answer, for threads the run was given and that
+// still wait on the agent: the threads split out of each, then the replies,
+// then the discussion record. The note listing a thread's splits goes before
+// its replies because a bare `!` sends the last message.
 func apply(r store.Review, ids []string, out claudeOutput, res *Result) error {
 	var ans Answer
 	raw := out.StructuredOutput
@@ -195,6 +241,37 @@ func apply(r store.Review, ids []string, out claudeOutput, res *Result) error {
 		given[id] = true
 	}
 	replied := map[string]bool{}
+	for _, id := range ids {
+		var asked []NewThread
+		for _, n := range ans.NewThreads {
+			if n.From == id {
+				asked = append(asked, n)
+			}
+		}
+		if len(asked) == 0 {
+			continue
+		}
+		_, err := r.Update(id, func(t *model.Thread) error {
+			if t.WaitingOn() != "agent" {
+				return nil
+			}
+			note, err := split(r, id, asked, res)
+			if err != nil {
+				return err
+			}
+			m, err := model.MakeMessage("agent", note, nil)
+			if err != nil {
+				return err
+			}
+			t.Messages = append(t.Messages, m)
+			replied[id] = true
+			res.Replied = append(res.Replied, id)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	for _, rep := range ans.Replies {
 		if !given[rep.Thread] {
 			continue

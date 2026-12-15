@@ -60,6 +60,7 @@ Thread
   status        open | resolved | orphaned
   messages      [Message]
   read_through  id of the last message the developer has seen
+  from          id of the thread this one was split out of, if any
 
 Message
   id
@@ -216,6 +217,11 @@ Sync runs only on request, never on a schedule.
   of the batch that still wait on the agent, ignores replies to any other
   thread, and reports batch threads left unanswered. The reply agent cannot
   write threads itself.
+- Asked in a thread to split it up, the agent returns the new threads in the
+  same answer, worded for the author unless the developer wants a discussion.
+  revai opens them and lists them in the original thread, ahead of the
+  agent's replies so that a bare `!` there still sends the last reply. The
+  text of one that cannot be placed is kept in that list.
 - One run per review is active at a time; a request made during a run is
   refused. A reply run with no thread waiting does nothing.
 - `revai list` marks threads the active run will answer as `pending`, and

@@ -120,6 +120,9 @@ func renderThread(t model.Thread, repo string) string {
 	if a := t.Anchor; a != nil {
 		where = fmt.Sprintf("%s:%d-%d (%s side)", a.Path, a.Start, a.End, a.Side)
 	}
+	if t.From != "" {
+		where += " · split from " + t.From
+	}
 	fmt.Fprintf(&b, "\n## Thread %s · %s · %s\n", t.ID, t.Origin, where)
 	if code := excerpt(t.Anchor, repo); code != "" {
 		b.WriteString("\n```\n" + code + "```\n")
@@ -168,17 +171,30 @@ func excerpt(a *model.Anchor, repo string) string {
 
 // AnswerSchema is the JSON Schema of a reply run's final answer.
 const AnswerSchema = `{"type":"object","additionalProperties":false,` +
-	`"required":["summary","replies","discussion"],"properties":{` +
+	`"required":["summary","new_threads","replies","discussion"],"properties":{` +
 	`"summary":{"type":"string"},` +
 	`"discussion":{"type":["string","null"]},` +
+	`"new_threads":{"type":"array","items":{"type":"object","additionalProperties":false,` +
+	`"required":["from","path","lines","body"],"properties":{"from":{"type":"string"},` +
+	`"path":{"type":["string","null"]},"lines":{"type":["string","null"]},"body":{"type":"string"}}}},` +
 	`"replies":{"type":"array","items":{"type":"object","additionalProperties":false,` +
 	`"required":["thread","body"],"properties":{"thread":{"type":"string"},"body":{"type":"string"}}}}}}`
+
+// NewThread is a thread the developer asked, in thread From, to have opened.
+// Without a Path it is a general comment on the change.
+type NewThread struct {
+	From  string `json:"from"`
+	Path  string `json:"path"`
+	Lines string `json:"lines"`
+	Body  string `json:"body"`
+}
 
 // Answer is a reply run's final answer. Replies to one thread are added in
 // order. A nil Discussion leaves the record as it is.
 type Answer struct {
-	Summary    string  `json:"summary"`
-	Discussion *string `json:"discussion"`
+	Summary    string      `json:"summary"`
+	Discussion *string     `json:"discussion"`
+	NewThreads []NewThread `json:"new_threads"`
 	Replies    []struct {
 		Thread string `json:"thread"`
 		Body   string `json:"body"`

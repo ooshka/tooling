@@ -9,15 +9,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/ooshka/tooling/internal/revai/agent"
-	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
 	"github.com/ooshka/tooling/internal/revai/reanchor"
 	"github.com/ooshka/tooling/internal/revai/store"
+	"github.com/ooshka/tooling/internal/revai/threads"
 )
 
 // Env is everything a command reads from or writes to its surroundings.
@@ -267,22 +265,6 @@ func summarize(t model.Thread, run *agent.State) summary {
 	return s
 }
 
-func location(t model.Thread) string {
-	a := t.Anchor
-	if a == nil {
-		return "(general)"
-	}
-	lines := strconv.Itoa(a.Start)
-	if a.End != a.Start {
-		lines = fmt.Sprintf("%d-%d", a.Start, a.End)
-	}
-	side := ""
-	if a.Side == "old" {
-		side = " (old)"
-	}
-	return a.Path + ":" + lines + side
-}
-
 func stateLabel(t model.Thread) string {
 	parts := []string{t.Status}
 	if w := t.WaitingOn(); w != "" {
@@ -298,7 +280,10 @@ func stateLabel(t model.Thread) string {
 }
 
 func renderThread(t model.Thread) string {
-	lines := []string{fmt.Sprintf("thread %s [%s] %s — %s", t.ID, t.Origin, location(t), stateLabel(t))}
+	lines := []string{fmt.Sprintf("thread %s [%s] %s — %s", t.ID, t.Origin, t.Location(), stateLabel(t))}
+	if t.From != "" {
+		lines = append(lines, "split from "+t.From)
+	}
 	for _, m := range t.Messages {
 		visibility := "private"
 		if m.IsRemote() {
@@ -378,7 +363,7 @@ func cmdList(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	threads, err := r.Threads()
+	all, err := r.Threads()
 	if err != nil {
 		return err
 	}
@@ -388,13 +373,13 @@ func cmdList(c *ctx) error {
 	}
 	path := ""
 	if c.args.has("path") {
-		if path, err = normalizePath(c.env.Cwd, r.RepoRoot, c.args.get("path")); err != nil {
+		if path, err = threads.NormalizePath(c.env.Cwd, r.RepoRoot, c.args.get("path")); err != nil {
 			return err
 		}
 	}
 	rows := []summary{}
 	var text []string
-	for _, t := range threads {
+	for _, t := range all {
 		switch {
 		case !c.args.has("all") && t.Status == "resolved":
 		case c.args.has("waiting-on") && t.WaitingOn() != c.args.get("waiting-on"):
@@ -403,7 +388,7 @@ func cmdList(c *ctx) error {
 		default:
 			s := summarize(t, run)
 			rows = append(rows, s)
-			text = append(text, fmt.Sprintf("%s  %-6s %s  [%s]  %s", t.ID, t.Origin, location(t), stateLabel(t), s.FirstLine))
+			text = append(text, fmt.Sprintf("%s  %-6s %s  [%s]  %s", t.ID, t.Origin, t.Location(), stateLabel(t), s.FirstLine))
 		}
 	}
 	return c.emit(rows, strings.Join(text, "\n"))
@@ -440,71 +425,6 @@ func cmdShow(c *ctx) error {
 	return c.emit(data, strings.Join(rendered, "\n\n"))
 }
 
-func parseLines(spec string) (int, int, error) {
-	a, b, ranged := strings.Cut(spec, "-")
-	start, err1 := strconv.Atoi(a)
-	end := start
-	var err2 error
-	if ranged {
-		end, err2 = strconv.Atoi(b)
-	}
-	if err1 != nil || err2 != nil {
-		return 0, 0, errorf("invalid --lines %q: expected A or A-B", spec)
-	}
-	if start < 1 || end < start {
-		return 0, 0, errorf("invalid --lines %q", spec)
-	}
-	return start, end, nil
-}
-
-// normalizePath turns a path given relative to cwd, or to the repository,
-// into a repository-relative path.
-func normalizePath(cwd, root, path string) (string, error) {
-	candidate := path
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(cwd, path)
-	}
-	if real, err := filepath.EvalSymlinks(candidate); err == nil {
-		realRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			return "", err
-		}
-		if rel, err := filepath.Rel(realRoot, real); err == nil && !strings.HasPrefix(rel, "..") {
-			return filepath.ToSlash(rel), nil
-		}
-	}
-	return filepath.ToSlash(filepath.Clean(path)), nil
-}
-
-func snippetFor(r store.Review, path, side string, start, end int) (*string, error) {
-	var content string
-	if side == "new" {
-		data, err := os.ReadFile(filepath.Join(r.RepoRoot, path))
-		if err != nil {
-			return nil, errorf("no such file: %s", path)
-		}
-		content = string(data)
-	} else {
-		meta, err := r.Meta()
-		if err != nil || meta.Base == nil {
-			return nil, err
-		}
-		content, err = gitx.Git(r.RepoRoot, "show", *meta.Base+":"+path)
-		if err != nil {
-			return nil, nil
-		}
-	}
-	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
-	if content == "" {
-		lines = nil
-	}
-	if end > len(lines) {
-		return nil, errorf("%s has %d lines; --lines ends at %d", path, len(lines), end)
-	}
-	s := strings.Join(lines[start-1:end], "\n")
-	return &s, nil
-}
-
 func cmdNew(c *ctx) error {
 	r, err := c.review()
 	if err != nil {
@@ -532,44 +452,18 @@ func cmdNew(c *ctx) error {
 		if !c.args.has("lines") {
 			return errorf("--path needs --lines")
 		}
-		start, end, err := parseLines(c.args.get("lines"))
-		if err != nil {
-			return err
-		}
-		path, err := normalizePath(c.env.Cwd, r.RepoRoot, c.args.get("path"))
-		if err != nil {
-			return err
-		}
 		side := c.args.get("side")
 		if side == "" {
 			side = "new"
 		}
-		snippet, err := snippetFor(r, path, side, start, end)
-		if err != nil {
+		if anchor, err = threads.NewAnchor(r, c.env.Cwd, c.args.get("path"), side, c.args.get("lines")); err != nil {
 			return err
 		}
-		anchor = &model.Anchor{Path: path, Side: side, Start: start, End: end,
-			Snippet: snippet, SHA: gitx.HeadSHA(r.RepoRoot)}
 	case c.args.has("lines"):
 		return errorf("--lines needs --path")
 	}
-	if err := r.Ensure(); err != nil {
-		return err
-	}
-	existing, err := r.Threads()
+	t, err := threads.Open(r, model.Thread{Origin: as, Anchor: anchor, Messages: []model.Message{msg}})
 	if err != nil {
-		return err
-	}
-	taken := map[string]bool{}
-	for _, t := range existing {
-		taken[t.ID] = true
-	}
-	id := model.NewID(3)
-	for taken[id] {
-		id = model.NewID(3)
-	}
-	t := model.Thread{ID: id, Origin: as, Anchor: anchor, Status: "open", Messages: []model.Message{msg}}
-	if err := r.Save(t); err != nil {
 		return err
 	}
 	if msg.Kind != "send" || !c.args.has("now") {
@@ -808,6 +702,9 @@ func cmdAgent(c *ctx) error {
 	}
 	for _, res := range out.Runs {
 		text = append(text, fmt.Sprintf("%s: %s ($%.2f, review total $%.2f)", res.Request, strings.TrimSpace(res.Result), res.Cost, res.TotalCost))
+		if len(res.Opened) > 0 {
+			text = append(text, "opened: "+strings.Join(res.Opened, " "))
+		}
 		if len(res.Unanswered) > 0 {
 			text = append(text, "unanswered: "+strings.Join(res.Unanswered, " "))
 		}

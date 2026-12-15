@@ -208,6 +208,45 @@ func TestAgentAnswerOnlyReachesGivenThreads(t *testing.T) {
 	eq(t, len(f.obj(nil, "show", done)["messages"].([]any)), 2)
 }
 
+func TestAgentSplitsThread(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	f.write("app.py", "one\ntwo\nthree\n")
+	src := f.newThread("split this", "--path", "app.py", "--lines", "1")
+	done := f.newThread("c")
+	f.ok(in("done"), "reply", done, "--as", "agent")
+	out, _ := json.Marshal(map[string]any{"session_id": "s1", "total_cost_usd": 0.1, "is_error": false, "result": "",
+		"structured_output": map[string]any{"summary": "Split.", "discussion": nil,
+			"new_threads": []map[string]any{
+				{"from": src, "path": "app.py", "lines": "2-3", "body": "inline"},
+				{"from": src, "path": nil, "lines": nil, "body": "general"},
+				{"from": src, "path": "app.py", "lines": "9", "body": "misplaced"},
+				{"from": done, "path": "app.py", "lines": "1", "body": "stray"},
+			},
+			"replies": []map[string]any{{"thread": src, "body": "polished"}}}})
+	f.agentEnv(script, log, string(out))
+	res := runs(f.obj(nil, "agent", "reply"))[0]
+	eq(t, []any{res["replied"], res["unanswered"]}, []any{[]any{src}, nil})
+	opened := res["opened"].([]any)
+	eq(t, len(opened), 2)
+	eq(t, len(f.list()), 4)
+
+	inline := f.obj(nil, "show", opened[0].(string))
+	eq(t, []any{inline["origin"], inline["from"], inline["status"]}, []any{"agent", src, "open"})
+	anchor := inline["anchor"].(map[string]any)
+	eq(t, []any{anchor["path"], anchor["start"], anchor["end"], anchor["snippet"]}, []any{"app.py", 2.0, 3.0, "two\nthree"})
+	eq(t, f.obj(nil, "show", opened[1].(string))["anchor"], nil)
+	contains(t, f.ok(nil, "show", opened[0].(string)), "split from "+src)
+	eq(t, f.obj(in("!"), "reply", opened[0].(string), "--as", "dev")["body"], "inline")
+
+	msgs := f.obj(nil, "show", src)["messages"].([]any)
+	eq(t, len(msgs), 3)
+	note := msgs[1].(map[string]any)["body"].(string)
+	contains(t, note, "- "+opened[0].(string)+" · app.py:2-3\n- "+opened[1].(string)+" · (general)")
+	contains(t, note, "at app.py:9 (app.py has 3 lines; the range ends at 9). Its text:\n\nmisplaced")
+	eq(t, f.obj(in("!"), "reply", src, "--as", "dev")["body"], "polished")
+}
+
 func TestAgentPRMode(t *testing.T) {
 	f := newFixture(t, testRemote)
 	f.git("branch", "main")
