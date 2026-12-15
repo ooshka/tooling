@@ -437,6 +437,28 @@ func TestStatusCounts(t *testing.T) {
 	})
 }
 
+func TestStages(t *testing.T) {
+	l := newListFixture(t)
+	stage := func(id string) any {
+		for _, row := range l.list("--all") {
+			if row["id"] == id {
+				return row["stage"]
+			}
+		}
+		return nil
+	}
+	eq(t, []any{stage(l.dev), stage(l.agent), stage(l.sent), stage(l.done)}, []any{"agent", "dev", "dev", "done"})
+	eq(t, l.obj(nil, "status")["stages"], map[string]any{"dev": 2, "agent": 1, "ready": 0, "done": 1})
+
+	l.ok(in("!"), "reply", l.agent, "--as", "dev")
+	eq(t, stage(l.agent), "ready")
+	l.ok(in("one more thing"), "reply", l.agent, "--as", "dev")
+	eq(t, stage(l.agent), "agent")
+	l.ok(in("answer"), "reply", l.agent, "--as", "agent")
+	eq(t, stage(l.agent), "dev")
+	contains(t, l.ok(nil, "status"), "stages   2 on dev, 1 on agent, 0 ready to post, 1 done")
+}
+
 func TestShowRender(t *testing.T) {
 	f := newFixture(t, testRemote)
 	id := f.newThread("first\nsecond", "--path", "app.py", "--lines", "4-5")

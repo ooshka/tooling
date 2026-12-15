@@ -20,6 +20,9 @@ type Client struct {
 	Base  string
 	Token string
 	HTTP  *http.Client
+	// User, when set, receives the name of the user the token belongs to
+	// with each response.
+	User *string
 }
 
 type Error struct{ Msg string }
@@ -124,6 +127,12 @@ func (c Client) do(method, path string, query url.Values, body []byte, out any) 
 		return Error{"bitbucket: " + err.Error()}
 	}
 	defer resp.Body.Close()
+	if name := resp.Header.Get("X-AUSERNAME"); name != "" && c.User != nil {
+		// The header is URL-encoded.
+		if *c.User, err = url.QueryUnescape(name); err != nil {
+			*c.User = name
+		}
+	}
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err

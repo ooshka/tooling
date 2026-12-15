@@ -69,7 +69,8 @@ func syncRemote(c *ctx, r *store.Review) (*remoteReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken}
+	var user string
+	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken, User: &user}
 
 	meta, err := r.Meta()
 	if err != nil {
@@ -117,7 +118,7 @@ func syncRemote(c *ctx, r *store.Review) (*remoteReport, error) {
 	if err != nil {
 		return nil, err
 	}
-	rep, err := pull.Import(*r, roots)
+	rep, err := pull.Import(*r, roots, user)
 	if err != nil {
 		return nil, err
 	}

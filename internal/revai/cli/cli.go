@@ -240,6 +240,7 @@ type summary struct {
 	Anchor     *model.Anchor `json:"anchor"`
 	Remote     *model.Remote `json:"remote"`
 	WaitingOn  *string       `json:"waiting_on"`
+	Stage      string        `json:"stage"`
 	Messages   int           `json:"messages"`
 	Queued     int           `json:"queued"`
 	Failed     int           `json:"failed"`
@@ -253,7 +254,7 @@ type summary struct {
 func summarize(t model.Thread, run *agent.State) summary {
 	s := summary{ID: t.ID, Origin: t.Origin, Status: t.Status, Anchor: t.Anchor, Remote: t.Remote,
 		Messages: len(t.Messages), Queued: t.Sends("queued"), Failed: t.Sends("failed"), Pending: run.Pending(t),
-		Unread: t.Unread()}
+		Unread: t.Unread(), Stage: t.Stage(run.Pending(t))}
 	if w := t.WaitingOn(); w != "" {
 		s.WaitingOn = &w
 	}
@@ -324,22 +325,27 @@ func cmdStatus(c *ctx) error {
 	}
 	counts := map[string]int{"threads": len(threads), "open": 0, "resolved": 0, "orphaned": 0,
 		"waiting_on_agent": 0, "waiting_on_dev": 0, "queued": 0, "failed": 0}
+	run, err := agent.Current(r)
+	if err != nil {
+		return err
+	}
+	stages := map[string]int{}
+	for _, s := range model.Stages {
+		stages[s] = 0
+	}
 	for _, t := range threads {
 		counts[t.Status]++
+		stages[t.Stage(run.Pending(t))]++
 		if w := t.WaitingOn(); w != "" {
 			counts["waiting_on_"+w]++
 		}
 		counts["queued"] += t.Sends("queued")
 		counts["failed"] += t.Sends("failed")
 	}
-	run, err := agent.Current(r)
-	if err != nil {
-		return err
-	}
 	data := map[string]any{
 		"review": r.Key, "path": r.Path, "exists": r.Exists(), "agent": run,
 		"base": meta.Base, "head": meta.Head, "pr": meta.PR, "session": meta.Session,
-		"counts": counts,
+		"counts": counts, "stages": stages,
 	}
 	spend := "-"
 	if meta.Session != nil && meta.Session.Runs > 0 {
@@ -350,7 +356,8 @@ func cmdStatus(c *ctx) error {
 		"store    " + r.Path,
 		fmt.Sprintf("threads  %d (%d open, %d resolved, %d orphaned)",
 			counts["threads"], counts["open"], counts["resolved"], counts["orphaned"]),
-		fmt.Sprintf("waiting  %d on agent, %d on dev", counts["waiting_on_agent"], counts["waiting_on_dev"]),
+		fmt.Sprintf("stages   %d on dev, %d on agent, %d ready to post, %d done",
+			stages[model.StageDev], stages[model.StageAgent], stages[model.StageReady], stages[model.StageDone]),
 		fmt.Sprintf("sends    %d queued, %d failed", counts["queued"], counts["failed"]),
 		"spend    " + spend,
 		"agent    " + describeRun(run),

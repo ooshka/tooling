@@ -69,6 +69,7 @@ Message
   body          markdown
   created_at    ISO 8601
   send          { state: queued|posted|failed, remote_id, error } (kind send)
+  mine          the developer wrote this remote message on Bitbucket
 ```
 
 - Messages are append-only and ordered by creation. Only sync (remote
@@ -80,7 +81,14 @@ Message
   `read_through` message.
 - A thread whose last message is a developer `comment` is waiting on the
   agent; one whose last message is from the agent or the remote is waiting on
-  the developer. A `send` waits on no one.
+  the developer. A `send` waits on no one, nor does a comment the developer
+  wrote on Bitbucket, recognised as by the user the access token belongs to.
+- A thread's **stage**, in `revai list --json` and counted by `revai status`,
+  says who has to act:
+  - `dev`: it waits on the developer, or a send failed to post.
+  - `agent`: it waits on the agent, or the active run is answering it.
+  - `ready`: nobody's turn, with sends queued for `revai post`.
+  - `done`: resolved, or nothing left to say or post.
 
 ### Sends
 
@@ -249,15 +257,23 @@ Sync runs only on request, never on a schedule.
 
 ## Neovim client
 
-- Signs and quickfix come from `revai list --json`, coloured by origin and
-  marked by state: failed to post, agent working, unread, queued, waiting on
-  you, orphaned.
+- Signs, quickfix, thread borders and the statusline all come from
+  `revai list --json` and show each thread's stage with the same icon and
+  colour, adding whether a send failed, the agent is working or there is
+  something unread.
+- The statusline counts threads by stage, and progress as the ready and done
+  ones out of all.
+- `<leader>mw` lists the threads waiting on you, `<leader>mq` those with sends
+  to post and `<leader>ml` every open one, by stage. A list keeps its order
+  while threads change, and a thread that leaves it does not make `]q` skip
+  the next.
 - A thread opens as a read-only timeline, with public and private messages
   styled apart, and a compose buffer below it. Saving or closing the compose
   buffer adds its text as a developer message; empty text adds nothing.
   Everything typed is the developer's, and only `!` has meaning.
-- The timeline re-renders when the thread changes, so agent replies appear in
-  place.
+- The timeline and the preview (`<leader>mk`) open at the first unread
+  message, or at the end, and re-render when the thread changes, so agent
+  replies appear in place.
 - The agent runs only on request: `<leader>ms` asks it to answer every
   thread waiting on it, as one batch, and `<leader>mr` to review the change.
 - `<leader>mp` (`:ReviewPost`) shows how many sends are queued, asks for

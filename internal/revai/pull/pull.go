@@ -23,17 +23,18 @@ type Report struct {
 func messageID(commentID int) string { return "bb" + strconv.Itoa(commentID) }
 
 // messages flattens a comment and its replies, leaving out comments that are
-// the published copies of posted sends.
-func messages(c bitbucket.Comment, posted map[int]bool) []model.Message {
+// the published copies of posted sends. Those by user are marked as the
+// developer's own.
+func messages(c bitbucket.Comment, posted map[int]bool, user string) []model.Message {
 	var out []model.Message
 	if !posted[c.ID] {
 		out = append(out, model.Message{
 			ID: messageID(c.ID), Author: "remote:" + c.Author.Name, Kind: "comment",
-			Body: c.Text, CreatedAt: c.Created(),
+			Body: c.Text, CreatedAt: c.Created(), Mine: user != "" && c.Author.Name == user,
 		})
 	}
 	for _, r := range c.Comments {
-		out = append(out, messages(r, posted)...)
+		out = append(out, messages(r, posted, user)...)
 	}
 	return out
 }
@@ -83,8 +84,9 @@ func encode(t model.Thread) string {
 // local thread whose send was posted, gets that comment's replies; other
 // roots become new remote threads. Remote threads follow Bitbucket's anchor
 // and resolved state. Threads whose remote comment is gone lose its
-// messages, and are deleted when nothing is left.
-func Import(r store.Review, roots []bitbucket.Comment) (Report, error) {
+// messages, and are deleted when nothing is left. user is the developer's
+// Bitbucket name, or "" when it is not known.
+func Import(r store.Review, roots []bitbucket.Comment, user string) (Report, error) {
 	rep := Report{Added: []string{}, Updated: []string{}, Removed: []string{}}
 	if err := r.Ensure(); err != nil {
 		return rep, err
@@ -108,7 +110,7 @@ func Import(r store.Review, roots []bitbucket.Comment) (Report, error) {
 
 	seen := map[string]bool{}
 	for _, c := range roots {
-		remote := messages(c, posted)
+		remote := messages(c, posted, user)
 		id, ok := linked[c.ID]
 		if !ok {
 			t := model.Thread{ID: messageID(c.ID), Origin: "remote", Anchor: anchorOf(c),

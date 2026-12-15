@@ -41,6 +41,7 @@ func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
 			w.Write([]byte(`{"errors":[{"message":"Authentication failed."}]}`))
 			return
 		}
+		w.Header().Set("X-AUSERNAME", "me")
 		switch r.URL.Path {
 		case repo:
 			if fb.noPR || r.URL.Query().Get("at") != "refs/heads/feature/example" {
@@ -334,4 +335,29 @@ func TestFailedSendKeepsThreadOrderUntilRetried(t *testing.T) {
 	f.fails(nil, "post")
 	eq(t, len(fb.posts), 0)
 	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["failed"], 1.0)
+}
+
+func TestSyncOwnCommentsWaitOnNobody(t *testing.T) {
+	f := newFixture(t, testRemote)
+	fb := newFakeBitbucket(t, f)
+	comment := func(id int, author string) map[string]any {
+		return map[string]any{"id": float64(id), "version": 0.0, "text": "x", "createdDate": 4102444800000.0 + float64(id),
+			"author": map[string]any{"name": author}, "comments": []any{}}
+	}
+	mine := comment(5, "me")
+	fb.activities = []map[string]any{
+		{"action": "COMMENTED", "commentAction": "ADDED", "comment": mine},
+		{"action": "COMMENTED", "commentAction": "ADDED", "comment": comment(6, "sam")},
+	}
+	state := func() map[string]any {
+		f.ok(nil, "sync")
+		out := map[string]any{}
+		for _, row := range f.list() {
+			out[row["id"].(string)] = []any{row["stage"], row["unread"]}
+		}
+		return out
+	}
+	eq(t, state(), map[string]any{"bb5": []any{"done", false}, "bb6": []any{"dev", true}})
+	mine["comments"] = []any{comment(7, "sam")}
+	eq(t, state()["bb5"], []any{"dev", true})
 }

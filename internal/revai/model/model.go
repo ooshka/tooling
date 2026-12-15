@@ -47,6 +47,8 @@ type Message struct {
 	Body      string `json:"body"`
 	CreatedAt string `json:"created_at"`
 	Send      *Send  `json:"send"`
+	// Mine marks a remote message the developer wrote on Bitbucket.
+	Mine bool `json:"mine,omitempty"`
 }
 
 func (m Message) IsRemote() bool { return strings.HasPrefix(m.Author, "remote:") }
@@ -90,7 +92,7 @@ func (t Thread) Unread() bool {
 		}
 	}
 	for _, m := range t.Messages[start:] {
-		if m.Author != "dev" {
+		if m.Author != "dev" && !m.Mine {
 			return true
 		}
 	}
@@ -106,20 +108,48 @@ func (t *Thread) MarkRead() {
 
 // WaitingOn reports who is expected to write next: "agent", "dev" or "".
 // A developer comment waits on the agent, an agent or remote message waits on
-// the developer, and a send waits on nobody.
+// the developer, and a send or the developer's own remote message waits on
+// nobody.
 func (t Thread) WaitingOn() string {
 	if t.Status == "resolved" || len(t.Messages) == 0 {
 		return ""
 	}
 	last := t.Messages[len(t.Messages)-1]
 	switch {
-	case last.Kind == "send":
+	case last.Kind == "send" || last.Mine:
 		return ""
 	case last.Author == "dev":
 		return "agent"
 	default:
 		return "dev"
 	}
+}
+
+// Stages of a thread, by who has to act on it.
+const (
+	StageDev   = "dev"   // the developer: to answer, or a send failed to post
+	StageAgent = "agent" // the agent: a developer comment to answer
+	StageReady = "ready" // nobody until `revai post`: it has queued sends
+	StageDone  = "done"  // nobody: resolved, or the developer's word is on the PR
+)
+
+var Stages = []string{StageDev, StageAgent, StageReady, StageDone}
+
+// Stage is where the thread stands. The latest message decides, so a thread
+// with a queued send that is discussed further is not ready. pending: the
+// active agent run will answer it.
+func (t Thread) Stage(pending bool) string {
+	switch w := t.WaitingOn(); {
+	case pending:
+		return StageAgent
+	case t.Sends("failed") > 0:
+		return StageDev
+	case w != "":
+		return w
+	case t.Sends("queued") > 0:
+		return StageReady
+	}
+	return StageDone
 }
 
 // Sends counts the thread's sends in the given state.
