@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,6 +48,20 @@ var isolation = []string{
 	"--strict-mcp-config",
 	"--disable-slash-commands",
 	"--setting-sources", "",
+}
+
+// readableDirs lists the directories outside the repository the agent may
+// read, so it can consult sibling repositories the developer points it to.
+func readableDirs() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Join(home, "projects")
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return nil
+	}
+	return []string{dir}
 }
 
 // DisallowedTools backs up the CLI's own refusal of developer-only commands.
@@ -342,6 +357,9 @@ func invoke(r store.Review, req Request, prompt string, opts Options) (claudeOut
 	args = append(args, isolation...)
 	if opts.Model != "" {
 		args = append(args, "--model", opts.Model)
+	}
+	for _, dir := range readableDirs() {
+		args = append(args, "--add-dir", dir)
 	}
 	args = append(args, "--allowedTools")
 	args = append(args, AllowedTools...)
