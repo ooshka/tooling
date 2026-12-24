@@ -108,6 +108,7 @@ func commands() []command {
 			{name: "as", value: true, choices: model.LocalAuthors},
 			{name: "now"},
 		}, cmdReply, false},
+		{"unqueue", "unqueue THREAD: take back its latest send that is not posted", nil, cmdUnqueue, true},
 		{"resolve", "resolve THREAD", nil, func(c *ctx) error { return setStatus(c, "resolved") }, true},
 		{"reopen", "reopen THREAD", nil, func(c *ctx) error { return setStatus(c, "open") }, true},
 		{"read", "mark THREAD read", nil, cmdRead, true},
@@ -562,6 +563,31 @@ func cmdReply(c *ctx) error {
 		return err
 	}
 	return perr
+}
+
+func cmdUnqueue(c *ctx) error {
+	id, err := c.onePositional("THREAD")
+	if err != nil {
+		return err
+	}
+	r, err := c.review()
+	if err != nil {
+		return err
+	}
+	var msg model.Message
+	var kept bool
+	_, err = r.Update(id, func(t *model.Thread) (err error) {
+		msg, kept, err = t.Unqueue()
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	text := msg.ID + " removed"
+	if kept {
+		text = msg.ID + " kept as a private comment"
+	}
+	return c.emit(map[string]any{"thread": id, "message": msg, "kept": kept}, text)
 }
 
 func setStatus(c *ctx, status string) error {

@@ -76,7 +76,8 @@ Message
 ```
 
 - Messages are append-only and ordered by creation. Only sync (remote
-  messages) and posting (the `send` block) change an existing message.
+  messages), posting (the `send` block) and `revai unqueue` change or remove an
+  existing message.
 - `comment` messages from dev and agent are private. `remote:<username>`
   messages are public and owned by sync.
 - A thread with no anchor is a general comment on the PR.
@@ -113,6 +114,11 @@ so a review is written locally and published in one go, as with a Bitbucket
 review. `revai status` counts the queued sends and `revai post --dry-run`
 lists what would be posted. `--now` on `revai new` or `revai reply` posts the
 thread's waiting sends as soon as the send is saved.
+
+`revai unqueue THREAD` takes back the thread's latest send that is not posted.
+A send that copies the message before it is removed; one with text of its own
+stays as a private comment, which a bare `!` right after it queues again. An
+`unconfirmed` send is refused, since it may already be on the PR.
 
 `revai post` publishes each thread's sends in order, so replies keep their
 order. The first posted send of a local thread starts a Bitbucket comment
@@ -165,6 +171,7 @@ revai show THREAD | --all                      rendered thread(s)
 revai new [--path P --lines A-B [--side old]] [--as agent] [--now] < body
 revai reply THREAD --as dev|agent [--now] < body
                                                a body of `!` or `! <text>` is a send
+revai unqueue THREAD                           take back its latest unposted send
 revai resolve THREAD | reopen THREAD           local status
 revai read THREAD                              mark seen (replying as dev does too)
 revai sync [--local]                           re-place local threads and pull the PR
@@ -321,6 +328,8 @@ Sync runs only on request, never on a schedule.
 - `<leader>my` queues the last message of the thread in the preview or thread
   window, as a reply of `!` does. It refuses a message that is already queued
   or on the PR, or that arrived after the thread was drawn.
+- `<leader>mY` takes back the latest unposted send of the thread in the preview
+  or thread window (`revai unqueue`), leaving the window open.
 - The agent runs only on request: `<leader>ma` asks it to answer every
   thread waiting on it, as one batch, `<leader>mr` to review the change and
   `<leader>mv` to audit the PR's threads after a push. Verdicts show in lists

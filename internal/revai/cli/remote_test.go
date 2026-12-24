@@ -419,6 +419,26 @@ func TestPostDoesNotRepeatAnAcceptedComment(t *testing.T) {
 	}
 }
 
+func TestUnqueueLeavesWhatMayBeOnThePR(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	id := f.newThread("! Note.")
+	fb.setLose(true)
+	f.fails(nil, "post")
+	fb.setLose(false)
+	contains(t, f.fails(nil, "unqueue", id), "may already be on the PR")
+	f.ok(nil, "post")
+	contains(t, f.fails(nil, "unqueue", id), "no unposted send")
+}
+
+func TestUnqueueTakesBackARefusedSend(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	id := f.newThread("! Note.")
+	fb.refuse = true
+	f.fails(nil, "post")
+	f.ok(nil, "unqueue", id)
+	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["failed"], 0.0)
+}
+
 func TestPostRepeatsARefusedComment(t *testing.T) {
 	f, fb := newAuditFixture(t)
 	id := f.newThread("! Note.")

@@ -182,6 +182,33 @@ func (t *Thread) MarkRead() {
 	}
 }
 
+// Unqueue takes back the thread's latest unposted send. A copy of the message
+// before it is removed; a send with text of its own stays as a private comment,
+// so the text is not lost. It returns the message and whether it stayed.
+func (t *Thread) Unqueue() (Message, bool, error) {
+	i := len(t.Messages) - 1
+	for i >= 0 && !t.Messages[i].Unposted() {
+		i--
+	}
+	if i < 0 {
+		return Message{}, false, errors.New("no unposted send in thread " + t.ID)
+	}
+	m := t.Messages[i]
+	if m.Send.Unconfirmed {
+		return Message{}, false, errors.New("the send may already be on the PR; `revai post` finds out")
+	}
+	if i == 0 || t.Messages[i-1].Body != m.Body {
+		m.Kind, m.Send = "comment", nil
+		t.Messages[i] = m
+		return m, true, nil
+	}
+	t.Messages = append(t.Messages[:i], t.Messages[i+1:]...)
+	if t.ReadThrough == m.ID {
+		t.ReadThrough = t.Messages[i-1].ID
+	}
+	return m, false, nil
+}
+
 // WaitingOn reports who is expected to write next: "agent", "dev" or "".
 // A developer comment waits on the agent, an agent or remote message waits on
 // the developer, and a send or the developer's own remote message waits on

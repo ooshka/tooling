@@ -321,6 +321,44 @@ func TestReplyBareBangCopiesPrevious(t *testing.T) {
 	eq(t, m["send"].(map[string]any)["state"], "queued")
 }
 
+func TestUnqueueRemovesACopy(t *testing.T) {
+	f, id := replyFixture(t)
+	f.ok(in("Polished text."), "reply", id, "--as", "agent")
+	before := f.obj(nil, "show", id)["messages"]
+	f.ok(in("!"), "reply", id, "--as", "dev")
+	eq(t, f.obj(nil, "unqueue", id)["kept"], false)
+	eq(t, f.obj(nil, "show", id)["messages"], before)
+	row := f.list()[0]
+	eq(t, []any{row["queued"], row["stage"], row["unread"]}, []any{0.0, "dev", false})
+	contains(t, f.fails(nil, "unqueue", id), "no unposted send")
+}
+
+func TestUnqueueKeepsTypedTextPrivate(t *testing.T) {
+	f := newFixture(t, testRemote)
+	id := f.newThread("! my words")
+	eq(t, f.obj(nil, "unqueue", id)["kept"], true)
+	msgs := f.obj(nil, "show", id)["messages"].([]any)
+	m := msgs[0].(map[string]any)
+	eq(t, []any{len(msgs), m["kind"], m["body"], m["send"]}, []any{1, "comment", "my words", nil})
+}
+
+func TestUnqueueFindsASendDiscussedFurther(t *testing.T) {
+	f, id := replyFixture(t)
+	f.ok(in("!"), "reply", id, "--as", "dev")
+	f.ok(in("wait"), "reply", id, "--as", "agent")
+	f.ok(nil, "unqueue", id)
+	msgs := f.obj(nil, "show", id)["messages"].([]any)
+	eq(t, []any{len(msgs), msgs[1].(map[string]any)["body"]}, []any{2, "wait"})
+	eq(t, f.list()[0]["unread"], true)
+}
+
+func TestUnqueueIsTheDevelopers(t *testing.T) {
+	f := newFixture(t, testRemote)
+	id := f.newThread("! x")
+	f.agent = true
+	contains(t, f.fails(nil, "unqueue", id), "not available to the review agent")
+}
+
 func TestReplyBangWithText(t *testing.T) {
 	f, id := replyFixture(t)
 	m := f.obj(in("! my words"), "reply", id, "--as", "dev")
