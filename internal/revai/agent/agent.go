@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ooshka/tooling/internal/revai/bitbucket"
 	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
 	"github.com/ooshka/tooling/internal/revai/store"
@@ -118,17 +119,35 @@ type Error struct{ Msg string }
 func (e Error) Error() string { return e.Msg }
 
 // Mode is "pr" when HEAD has commits its base does not, otherwise "explore".
-// The base is origin/HEAD, falling back to main.
-func Mode(root string) (mode, base string) {
-	base = "main"
-	if out, err := gitx.Git(root, "rev-parse", "--abbrev-ref", "origin/HEAD"); err == nil {
-		base = strings.TrimSpace(out)
+// The base is the target branch of pr or, without a PR, origin/HEAD, falling
+// back to main.
+func Mode(root string, pr *store.PR) (mode, base string, err error) {
+	if pr != nil && pr.To != "" {
+		if base, err = targetBranch(root, pr.To); err != nil {
+			return "", "", err
+		}
+	} else {
+		base = "main"
+		if out, err := gitx.Git(root, "rev-parse", "--abbrev-ref", "origin/HEAD"); err == nil {
+			base = strings.TrimSpace(out)
+		}
 	}
 	out, err := gitx.Git(root, "rev-list", "--count", base+"..HEAD")
 	if n, convErr := strconv.Atoi(strings.TrimSpace(out)); err == nil && convErr == nil && n > 0 {
-		return "pr", base
+		return "pr", base, nil
 	}
-	return "explore", base
+	return "explore", base, nil
+}
+
+// targetBranch is the revision of a PR's target branch, preferring the
+// remote-tracking branch since a local one may lag behind it.
+func targetBranch(root, name string) (string, error) {
+	for _, rev := range []string{"origin/" + name, name} {
+		if gitx.HasCommit(root, rev) {
+			return rev, nil
+		}
+	}
+	return "", Error{fmt.Sprintf("the PR's target branch %s is not in this clone; run `git fetch origin` first", name)}
 }
 
 type claudeOutput struct {
@@ -142,16 +161,31 @@ type claudeOutput struct {
 // runOnce makes one request in a new agent session. A reply or audit run is
 // about the threads in ids. The caller holds the run lock.
 func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, error) {
-	mode, base := Mode(r.RepoRoot)
+	meta, err := r.Meta()
+	if err != nil {
+		return Result{}, err
+	}
+	mode, base, err := Mode(r.RepoRoot, meta.PR)
+	if err != nil {
+		return Result{}, err
+	}
 	if req == Review && mode == "explore" {
 		return Result{}, Error{fmt.Sprintf("nothing to review: HEAD has no commits beyond %s; ask about code in threads instead", base)}
 	}
 	res := Result{Request: req, Mode: mode}
-	meta, err := r.Meta()
+	if meta.Base == nil || *meta.Base != base {
+		// A brief describes the change from one base. The agent reads the
+		// base from `revai status`, so it is recorded before the run.
+		meta.Base, meta.Head = &base, nil
+		if err := r.SaveMeta(meta); err != nil {
+			return res, err
+		}
+	}
+	brief, err := r.Context()
 	if err != nil {
 		return res, err
 	}
-	brief, err := r.Context()
+	briefWritten, err := r.ContextWritten()
 	if err != nil {
 		return res, err
 	}
@@ -201,9 +235,12 @@ func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, e
 	}
 	res.TotalCost = spent.Cost
 	meta.Session = &spent
-	if in.BriefStale && !res.IsError {
-		b := base
-		meta.Base, meta.Head = &b, head
+	written, err := r.ContextWritten()
+	if err != nil {
+		return res, err
+	}
+	if !written.Equal(briefWritten) {
+		meta.Head = head
 	}
 	return res, r.SaveMeta(meta)
 }
@@ -395,11 +432,12 @@ func invoke(r store.Review, req Request, prompt string, opts Options) (claudeOut
 		args = append(args, answerDisallowed...)
 		args = append(args, "--json-schema", schema)
 	}
-	args = append(args, "--", prompt)
 
 	cmd := exec.Command(claude, args...)
 	cmd.Dir = r.RepoRoot
-	cmd.Env = append(append([]string{}, opts.Environ...), EnvAgent+"=1", EnvReview+"="+r.Key)
+	// Linux limits the size of a single argument, so the prompt goes on stdin.
+	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Env = append(agentEnviron(opts.Environ), EnvAgent+"=1", EnvReview+"="+r.Key)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := runForwardingSignals(cmd, opts.Signals)
@@ -417,6 +455,18 @@ func invoke(r store.Review, req Request, prompt string, opts Options) (claudeOut
 		return out, Error{"agent failed: " + clip(msg)}
 	}
 	return out, nil
+}
+
+// agentEnviron is environ without the Bitbucket token: the agent reads text
+// written by others and never talks to Bitbucket.
+func agentEnviron(environ []string) []string {
+	out := make([]string, 0, len(environ)+2)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, bitbucket.EnvToken+"=") {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // runForwardingSignals runs cmd in its own process group, passing any signal

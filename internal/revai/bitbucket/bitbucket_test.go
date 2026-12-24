@@ -109,7 +109,9 @@ func TestErrors(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Repository proj/nope does not exist.") {
 		t.Fatalf("got %v", err)
 	}
-	_, err = Client{Base: "http://127.0.0.1:1", Token: "secret"}.PR("proj", "widget", 1)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	_, err = Client{Base: closed.URL, Token: "secret"}.PR("proj", "widget", 1)
 	if err == nil || !strings.HasPrefix(err.Error(), "bitbucket: ") {
 		t.Fatalf("got %v", err)
 	}

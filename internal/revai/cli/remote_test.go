@@ -9,18 +9,27 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 )
 
 // fakeBitbucket serves PR 7332 of proj/widget from the bitbucket package's
 // fixtures; tests edit the returned activities between syncs.
 type fakeBitbucket struct {
+	// mu is held for each request. An aborted request does not order the
+	// handler before the test, so setLose takes it too.
+	mu         sync.Mutex
 	srv        *httptest.Server
 	activities []map[string]any
 	noPR       bool
 	// head replaces the PR's latest commit when set.
-	head  string
-	posts []map[string]any
+	head string
+	// target replaces the PR's target branch when set.
+	target string
+	// lose makes the server accept a comment without answering; refuse makes
+	// it turn comments down.
+	lose, refuse bool
+	posts        []map[string]any
 }
 
 func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
@@ -39,6 +48,8 @@ func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
 	}
 	const repo = "/rest/api/1.0/projects/proj/repos/widget/pull-requests"
 	fb.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fb.mu.Lock()
+		defer fb.mu.Unlock()
 		if r.Header.Get("Authorization") != "Bearer secret" {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte(`{"errors":[{"message":"Authentication failed."}]}`))
@@ -60,18 +71,33 @@ func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
 			if fb.head != "" {
 				data = bytes.ReplaceAll(data, []byte("32cede47470a04c54eb35f655190cc8c43985a4d"), []byte(fb.head))
 			}
+			if fb.target != "" {
+				var pr map[string]any
+				json.Unmarshal(data, &pr)
+				pr["toRef"].(map[string]any)["displayId"] = fb.target
+				data, _ = json.Marshal(pr)
+			}
 			w.Write(data)
+		case repo + "/7332/diff/m.go":
+			w.Write([]byte(`{"diffs":[{"hunks":[{"segments":[{"type":"ADDED","lines":[{"source":0,"destination":3}]}]}]}]}`))
 		case repo + "/7332/comments":
+			if fb.refuse {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			var nc map[string]any
 			json.NewDecoder(r.Body).Decode(&nc)
 			fb.posts = append(fb.posts, nc)
 			c := map[string]any{"id": float64(990000 + len(fb.posts)), "version": 0.0, "text": nc["text"],
-				"createdDate": 4102444800000.0, "author": map[string]any{"name": "me"}, "comments": []any{}}
+				"createdDate": 4102444800000.0, "author": map[string]any{"name": "me"}, "comments": []any{}, "anchor": nc["anchor"]}
 			if parent, ok := nc["parent"].(map[string]any); ok {
 				p := fb.comment(int(parent["id"].(float64)))
 				p["comments"] = append(p["comments"].([]any), c)
 			} else {
 				fb.activities = append(fb.activities, map[string]any{"action": "COMMENTED", "commentAction": "ADDED", "comment": c})
+			}
+			if fb.lose {
+				panic(http.ErrAbortHandler)
 			}
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(c)
@@ -89,6 +115,12 @@ func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
 	f.bitbucketURL, f.bitbucketToken = fb.srv.URL, "secret"
 	f.git("checkout", "-qb", "feature/example")
 	return fb
+}
+
+func (fb *fakeBitbucket) setLose(lose bool) {
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	fb.lose = lose
 }
 
 // comment finds the root comment with id, or the reply with id under it.
@@ -345,6 +377,73 @@ func TestFailedSendKeepsThreadOrderUntilRetried(t *testing.T) {
 	f.fails(nil, "post")
 	eq(t, len(fb.posts), 0)
 	eq(t, f.obj(nil, "status")["counts"].(map[string]any)["failed"], 1.0)
+}
+
+func TestPostInline(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	f.ok(in("! Added."), "new", "--path", "m.go", "--lines", "2-3", "--now")
+	f.ok(in("! Context."), "new", "--path", "m.go", "--lines", "5", "--now")
+	anchor := func(line int, kind string) map[string]any {
+		return map[string]any{"path": "m.go", "line": line, "lineType": kind, "fileType": "TO", "diffType": "EFFECTIVE"}
+	}
+	eq(t, []any{fb.posts[0]["anchor"], fb.posts[1]["anchor"]}, []any{anchor(3, "ADDED"), anchor(5, "CONTEXT")})
+}
+
+func TestPostDoesNotRepeatAnAcceptedComment(t *testing.T) {
+	for _, syncBetween := range []bool{false, true} {
+		f, fb := newAuditFixture(t)
+		id := f.newThread("! Inline.", "--path", "m.go", "--lines", "3")
+		f.ok(in("! Reply."), "reply", id, "--as", "dev")
+		send := func(i int) map[string]any {
+			return f.obj(nil, "show", id)["messages"].([]any)[i].(map[string]any)["send"].(map[string]any)
+		}
+		retry := func() {
+			fb.setLose(true)
+			f.fails(nil, "post")
+			fb.setLose(false)
+			if syncBetween {
+				f.ok(nil, "sync")
+			}
+		}
+		retry()
+		eq(t, []any{send(0)["state"], send(0)["unconfirmed"], send(1)["state"]}, []any{"failed", true, "queued"})
+		retry()
+		eq(t, []any{send(0)["state"], send(0)["remote_id"], send(0)["unconfirmed"]}, []any{"posted", 990001.0, nil})
+		f.ok(nil, "post")
+		eq(t, []any{send(1)["state"], send(1)["remote_id"]}, []any{"posted", 990002.0})
+		eq(t, len(fb.posts), 2)
+
+		f.ok(nil, "sync")
+		eq(t, len(f.list("--all")), 1)
+		eq(t, len(f.obj(nil, "show", id)["messages"].([]any)), 2)
+	}
+}
+
+func TestPostRepeatsARefusedComment(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	id := f.newThread("! Note.")
+	fb.refuse = true
+	f.fails(nil, "post")
+	send := f.obj(nil, "show", id)["messages"].([]any)[0].(map[string]any)["send"].(map[string]any)
+	eq(t, []any{send["state"], send["unconfirmed"]}, []any{"failed", nil})
+	fb.refuse = false
+	f.ok(nil, "post")
+	eq(t, len(fb.posts), 1)
+}
+
+func TestPostIgnoresOlderAndOtherPeoplesCopies(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	f.newThread("! Note.")
+	fb.setLose(true)
+	f.fails(nil, "post")
+	fb.setLose(false)
+	accepted := fb.comment(990001)
+	accepted["createdDate"] = 1.0
+	other := map[string]any{"id": 5.0, "version": 0.0, "text": "Note.", "createdDate": 4102444800000.0,
+		"author": map[string]any{"name": "sam"}, "comments": []any{}}
+	fb.activities = append(fb.activities, map[string]any{"action": "COMMENTED", "commentAction": "ADDED", "comment": other})
+	f.ok(nil, "post")
+	eq(t, len(fb.posts), 2)
 }
 
 func TestSyncOwnCommentsWaitOnNobody(t *testing.T) {

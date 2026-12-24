@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/ooshka/tooling/internal/revai/agent"
 	"github.com/ooshka/tooling/internal/revai/bitbucket"
@@ -177,7 +178,7 @@ func newPoster(c *ctx, r store.Review, open bool) (*poster, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken}
+	client := bitbucket.Client{Base: base, Token: c.env.BitbucketToken, User: new(string)}
 	pr, err := client.PR(project, repo, meta.PR.ID)
 	if err != nil {
 		return nil, err
@@ -191,7 +192,9 @@ func newPoster(c *ctx, r store.Review, open bool) (*poster, error) {
 // postThread publishes a thread's queued and failed sends in order: a send on
 // a thread linked to a remote comment becomes a reply, the first send of any
 // other thread starts a new comment, inline when the thread has an anchor. A
-// failed send stops the rest of the thread so replies keep their order.
+// failed send stops the rest of the thread so replies keep their order. The
+// thread is saved around every request, so an interrupted run leaves its send
+// unconfirmed rather than looking as if it was never tried.
 func (p *poster) postThread(r store.Review, id string) ([]postResult, error) {
 	var results []postResult
 	_, err := r.Update(id, func(t *model.Thread) error {
@@ -202,7 +205,7 @@ func (p *poster) postThread(r store.Review, id string) ([]postResult, error) {
 				continue
 			}
 			res := postResult{Thread: t.ID, Message: m.ID, Action: postAction(*t, t.Remote != nil)}
-			posted, err := postSend(p.client, p.project, p.repo, p.pr, p.root, *t, m.Body)
+			posted, found, err := p.postSend(r, t, m)
 			if err != nil {
 				msg := err.Error()
 				m.Send.State, m.Send.Error = "failed", &msg
@@ -210,17 +213,24 @@ func (p *poster) postThread(r store.Review, id string) ([]postResult, error) {
 				results = append(results, res)
 				return nil
 			}
-			m.Send.State, m.Send.RemoteID, m.Send.Error = "posted", &posted.ID, nil
+			m.Send.State, m.Send.RemoteID, m.Send.Error, m.Send.Unconfirmed = "posted", &posted.ID, nil, false
 			if t.Remote == nil {
 				t.Remote = &model.Remote{CommentID: posted.ID, Version: posted.Version, State: "open"}
-				t.Audit = &model.Audit{SHA: p.pr.FromRef.LatestCommit}
-				if t.Anchor != nil {
+				// A comment found on the PR was made for an unknown commit,
+				// so its thread stays unaudited.
+				if !found {
+					t.Audit = &model.Audit{SHA: p.pr.FromRef.LatestCommit}
+				}
+				if t.Anchor != nil && (!found || t.Baseline == nil) {
 					b := *t.Anchor
 					t.Baseline = &b
 				}
 			}
 			res.State, res.RemoteID = "posted", &posted.ID
 			results = append(results, res)
+			if err := r.Save(*t); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -354,21 +364,103 @@ func postAction(t model.Thread, linked bool) string {
 	return "general"
 }
 
-func postSend(client bitbucket.Client, project, repo string, pr *bitbucket.PR, root string, t model.Thread, text string) (*bitbucket.Comment, error) {
-	nc := bitbucket.NewComment{Text: text}
+// postSend puts m, a send of t, on the pull request. found is true when an
+// earlier request turns out to have put it there already.
+func (p *poster) postSend(r store.Review, t *model.Thread, m *model.Message) (c *bitbucket.Comment, found bool, err error) {
+	if m.Send.Unconfirmed {
+		if c, err = p.findPosted(r, *t, *m); err != nil || c != nil {
+			return c, c != nil, err
+		}
+	}
+	nc := bitbucket.NewComment{Text: m.Body}
 	switch {
 	case t.Remote != nil:
 		nc.Parent = &bitbucket.ParentRef{ID: t.Remote.CommentID}
 	case t.Status == "orphaned":
-		return nil, errorf("the thread's lines are gone; re-anchor it before posting")
+		return nil, false, errorf("the thread's lines are gone; re-anchor it before posting")
 	case t.Anchor != nil:
-		a, err := inlineAnchor(client, project, repo, pr, root, *t.Anchor)
-		if err != nil {
-			return nil, err
+		if nc.Anchor, err = inlineAnchor(p.client, p.project, p.repo, p.pr, p.root, *t.Anchor); err != nil {
+			return nil, false, err
 		}
-		nc.Anchor = a
 	}
-	return client.PostComment(project, repo, pr.ID, nc)
+	m.Send.Unconfirmed = true
+	if err := r.Save(*t); err != nil {
+		return nil, false, err
+	}
+	c, err = p.client.PostComment(p.project, p.repo, p.pr.ID, nc)
+	if bitbucket.Refused(err) {
+		m.Send.Unconfirmed = false
+	}
+	return c, false, err
+}
+
+// clockSkew is how far Bitbucket's clock may be behind the local one.
+const clockSkew = time.Minute
+
+// findPosted looks on the pull request for the comment an unconfirmed send
+// may have made: the developer's own, with the send's text, in the same
+// place, no older than the send and not the copy of another one. It is nil
+// when there is none.
+func (p *poster) findPosted(r store.Review, t model.Thread, m model.Message) (*bitbucket.Comment, error) {
+	written, err := time.Parse(time.RFC3339, m.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	threads, err := r.Threads()
+	if err != nil {
+		return nil, err
+	}
+	taken := map[int]bool{}
+	for _, other := range append(threads, t) {
+		for _, om := range other.Messages {
+			if om.Send != nil && om.Send.RemoteID != nil {
+				taken[*om.Send.RemoteID] = true
+			}
+		}
+	}
+	roots, err := p.client.Threads(p.project, p.repo, p.pr.ID)
+	if err != nil {
+		return nil, err
+	}
+	matches := func(c bitbucket.Comment) bool {
+		return !taken[c.ID] && c.Author.Name == *p.client.User && sameText(c.Text, m.Body) &&
+			!time.UnixMilli(c.CreatedDate).Before(written.Add(-clockSkew))
+	}
+	if t.Remote == nil {
+		for i, c := range roots {
+			samePlace := (t.Anchor == nil && c.Anchor == nil) ||
+				(t.Anchor != nil && c.Anchor != nil && t.Anchor.Path == c.Anchor.Path)
+			if samePlace && matches(c) {
+				return &roots[i], nil
+			}
+		}
+		return nil, nil
+	}
+	for _, c := range roots {
+		if c.ID == t.Remote.CommentID {
+			return findReply(c.Comments, matches), nil
+		}
+	}
+	return nil, nil
+}
+
+func findReply(replies []bitbucket.Comment, matches func(bitbucket.Comment) bool) *bitbucket.Comment {
+	for i, c := range replies {
+		if matches(c) {
+			return &replies[i]
+		}
+		if hit := findReply(c.Comments, matches); hit != nil {
+			return hit
+		}
+	}
+	return nil
+}
+
+// sameText compares comment bodies apart from line endings and surrounding
+// whitespace, which a server may normalize.
+func sameText(a, b string) bool {
+	norm := func(s string) string { return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n")) }
+	return norm(a) == norm(b)
 }
 
 // inlineAnchor places a local anchor on the pull request's diff. New-side

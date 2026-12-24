@@ -71,7 +71,7 @@ Message
   kind          comment | send
   body          markdown
   created_at    ISO 8601
-  send          { state: queued|posted|failed, remote_id, error } (kind send)
+  send          { state: queued|posted|failed, remote_id, error, unconfirmed } (kind send)
   mine          the developer wrote this remote message on Bitbucket
 ```
 
@@ -121,6 +121,12 @@ post as replies. A send that cannot be posted is kept as `failed` with its
 error and is retried by the next `revai post`; a failure stops the rest of
 that thread's sends while other threads continue, and the command exits 1.
 Nothing is marked posted without a `remote_id` from Bitbucket.
+
+A send is saved as `unconfirmed` before its request goes out, and stays so when
+no answer comes back (a timeout, a server error, an interrupted run). The next
+`revai post` first looks on the PR for a comment of yours with its text, in the
+same place and no older than the send, and links to that instead of posting
+again.
 
 ## Storage
 
@@ -182,7 +188,8 @@ Sync runs only on request, never on a schedule.
   matches exactly once it moves there; otherwise it maps the range through
   `git diff -U0 <sha>`, keeping the lines that survived, and uses that to
   choose among several snippet matches. A placed thread gets a fresh snippet
-  and sha.
+  and sha. When this clone does not have `sha`, only a snippet that matches
+  exactly once places the thread.
 - Placing a thread leaves its `baseline` alone: `anchor` is where the code is
   now, `baseline` what the thread was written about. Posting a thread sets the
   baseline to the code it was posted on; a remote thread's is the anchor it was
@@ -226,8 +233,8 @@ Sync runs only on request, never on a schedule.
   running cost of every run is kept in `review.json`. Nothing carries over
   between runs except what revai puts in the prompt:
   - `context.md`, the brief of the change. A run writes it first when it is
-    missing or was written for an older HEAD: in PR mode from the
-    base...HEAD diff, in explore mode from the threads and the code they
+    missing or was written for an older HEAD or another base: in PR mode from
+    the base...HEAD diff, in explore mode from the threads and the code they
     reference.
   - `discussion.md`, the record of decisions, open concerns and things ruled
     out across threads, each entry naming its threads.
@@ -266,6 +273,11 @@ Sync runs only on request, never on a schedule.
   `revai status` reports the run. `revai agent cancel` stops the run and the
   agent's own commands. `revai agent reset` deletes the brief and the
   discussion record.
+- The base is the PR's target branch once `sync` has found the PR, otherwise
+  `origin/HEAD` or `main`. A run stops when the target branch is not in the
+  clone.
+- The prompt goes to `claude` on stdin, and `$BITBUCKET_READ_TOKEN` is removed
+  from the agent's environment.
 - The agent runs with `REVAI_AGENT=1`, under which revai refuses everything
   but agent-authored comments and the brief: no `--as dev`, sends, status
   changes, posting or nested agent runs.

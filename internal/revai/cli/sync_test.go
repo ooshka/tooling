@@ -113,6 +113,27 @@ func TestSyncOrphansAndRestores(t *testing.T) {
 	eq(t, []any{s, st}, []any{4, "open"})
 }
 
+func TestSyncPlacesBySnippetWithoutTheCommit(t *testing.T) {
+	f := newFixture(t, testRemote)
+	f.writeLines("m.go", append(numbered(6), "same", "same"))
+	f.commitAll("m")
+	unique := f.newThread("a", "--path", "m.go", "--lines", "3")
+	repeated := f.newThread("b", "--path", "m.go", "--lines", "7")
+	other := f.newThread("c", "--path", "app.py", "--lines", "2")
+	dir := f.obj(nil, "status")["path"].(string)
+	for _, id := range []string{unique, repeated} {
+		f.editThread(dir, id, func(t map[string]any) {
+			t["anchor"].(map[string]any)["sha"] = strings.Repeat("12", 20)
+		})
+	}
+	f.writeLines("m.go", append([]string{"new"}, append(numbered(6), "same", "same")...))
+	rep := f.sync()
+	eq(t, rep["moved"], []any{map[string]any{"id": unique, "from": "m.go:3", "to": "m.go:4", "how": "snippet"}})
+	eq(t, rep["orphaned"], []any{map[string]any{"id": repeated, "at": "m.go:7"}})
+	_, line, _, status := f.anchorOf(other)
+	eq(t, []any{line, status}, []any{2, "open"})
+}
+
 func TestSyncFollowsRenamesAndDeletes(t *testing.T) {
 	f := newFixture(t, testRemote)
 	f.writeLines("old.go", numbered(20))

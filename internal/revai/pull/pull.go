@@ -103,7 +103,12 @@ func Import(r store.Review, roots []bitbucket.Comment, user string) (Report, err
 				posted[*m.Send.RemoteID] = true
 			}
 		}
-		if t.Remote != nil {
+		if t.Remote == nil {
+			continue
+		}
+		// A comment can be imported before the local send that posted it is
+		// confirmed; the local thread is the one that keeps it.
+		if _, ok := linked[t.Remote.CommentID]; !ok || t.Origin != "remote" {
 			linked[t.Remote.CommentID] = t.ID
 		}
 	}

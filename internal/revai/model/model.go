@@ -38,6 +38,9 @@ type Send struct {
 	State    string  `json:"state"`
 	RemoteID *int    `json:"remote_id"`
 	Error    *string `json:"error"`
+	// Unconfirmed: a request to post it was made and its outcome is not
+	// known, so the comment may already be on the PR.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 type Message struct {

@@ -46,6 +46,12 @@ func HeadSHA(dir string) *string {
 	return &s
 }
 
+// HasCommit reports whether rev names a commit in the local repository.
+func HasCommit(dir, rev string) bool {
+	_, err := Git(dir, "rev-parse", "--verify", "--quiet", "--end-of-options", rev+"^{commit}")
+	return err == nil
+}
+
 func CurrentBranch(dir string) string {
 	out, err := Git(dir, "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil {

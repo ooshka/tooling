@@ -5,6 +5,7 @@ package bitbucket
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"time"
 )
+
+// EnvToken is the environment variable that holds the HTTP access token.
+const EnvToken = "BITBUCKET_READ_TOKEN"
 
 type Client struct {
 	// Base is the server URL, e.g. http://bitbucket.example.com:7990.
@@ -25,9 +29,20 @@ type Client struct {
 	User *string
 }
 
-type Error struct{ Msg string }
+type Error struct {
+	Msg string
+	// Status is the HTTP status of an error response, 0 for other failures.
+	Status int
+}
 
 func (e Error) Error() string { return e.Msg }
+
+// Refused reports whether err is the server turning a request down, so that
+// the request had no effect. After any other failure it may have had one.
+func Refused(err error) bool {
+	var e Error
+	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500
+}
 
 type Ref struct {
 	ID           string `json:"id"`
@@ -124,7 +139,7 @@ func (c Client) do(method, path string, query url.Values, body []byte, out any) 
 	}
 	resp, err := httpc.Do(req)
 	if err != nil {
-		return Error{"bitbucket: " + err.Error()}
+		return Error{Msg: "bitbucket: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	if name := resp.Header.Get("X-AUSERNAME"); name != "" && c.User != nil {
@@ -150,11 +165,11 @@ func (c Client) do(method, path string, query url.Values, body []byte, out any) 
 		if len(msg) > 300 {
 			msg = msg[:300]
 		}
-		return Error{fmt.Sprintf("bitbucket: %s %s: %s", resp.Status, path, msg)}
+		return Error{Msg: fmt.Sprintf("bitbucket: %s %s: %s", resp.Status, path, msg), Status: resp.StatusCode}
 	}
 	if out != nil && len(respBody) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
-			return Error{fmt.Sprintf("bitbucket: %s: %v", path, err)}
+			return Error{Msg: fmt.Sprintf("bitbucket: %s: %v", path, err)}
 		}
 	}
 	return nil

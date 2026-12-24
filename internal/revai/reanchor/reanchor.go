@@ -47,6 +47,16 @@ func where(a model.Anchor) string {
 type differ struct {
 	root    string
 	renames map[string]map[string]string // sha -> old path -> new path ("" when deleted)
+	known   map[string]bool              // sha -> the commit is in the local repository
+}
+
+func (d *differ) has(sha string) bool {
+	known, ok := d.known[sha]
+	if !ok {
+		known = gitx.HasCommit(d.root, sha)
+		d.known[sha] = known
+	}
+	return known
 }
 
 func (d *differ) renamed(sha, path string) (string, error) {
@@ -98,9 +108,12 @@ func readLines(path string) ([]string, error) {
 }
 
 // place finds where a's code is now; ok is false when it cannot be placed.
+// Clones share a review, so a's commit may be missing from this one; only a
+// snippet found exactly once then says where the code is.
 func place(d *differ, a model.Anchor) (model.Anchor, string, bool, error) {
 	path, hunks := a.Path, []anchor.Hunk(nil)
-	if a.SHA != nil {
+	diffable := a.SHA == nil || d.has(*a.SHA)
+	if a.SHA != nil && diffable {
 		to, err := d.renamed(*a.SHA, a.Path)
 		if err != nil {
 			return a, "", false, err
@@ -125,7 +138,7 @@ func place(d *differ, a model.Anchor) (model.Anchor, string, bool, error) {
 		snippet = *a.Snippet
 	}
 	p := anchor.Place(lines, snippet, hunks, a.Start, a.End)
-	if p.How == "" || p.End > len(lines) {
+	if p.How == "" || (!diffable && p.How != "snippet") || p.End > len(lines) {
 		return a, "", false, nil
 	}
 	text := strings.Join(lines[p.Start-1:p.End], "\n")
@@ -153,7 +166,7 @@ func Local(r store.Review) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
-	d := &differ{root: r.RepoRoot, renames: map[string]map[string]string{}}
+	d := &differ{root: r.RepoRoot, renames: map[string]map[string]string{}, known: map[string]bool{}}
 	for _, t := range threads {
 		if t.Origin == "remote" || t.Anchor == nil || t.Anchor.Side != "new" {
 			continue

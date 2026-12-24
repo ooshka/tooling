@@ -30,8 +30,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// fakeClaude writes a stand-in for `claude`. It logs its arguments and
-// environment and sleeps $FAKE_SLEEP seconds. It then prints $FAKE_OUT when
+// fakeClaude writes a stand-in for `claude`. It logs its arguments, prompt
+// and environment, sleeps $FAKE_SLEEP seconds and saves $FAKE_BRIEF as the
+// brief when set. It then prints $FAKE_OUT when
 // set, or else a successful answer replying "answer" to every thread waiting
 // on the agent, with $FAKE_DISCUSSION as the discussion record (null when
 // unset).
@@ -43,10 +44,14 @@ func fakeClaude(t *testing.T, f *fixture) (script, log string) {
 {
   echo "ARGS"
   for a in "$@"; do echo "$a"; done
+  echo "PROMPT"
+  cat
   echo "ENV REVAI_AGENT=$REVAI_AGENT REVAI_REVIEW=$REVAI_REVIEW"
+  echo "TOKEN=$BITBUCKET_READ_TOKEN"
   echo "CWD $(pwd)"
 } >> "$FAKE_LOG"
 if [ -n "$FAKE_SLEEP" ]; then sleep "$FAKE_SLEEP"; fi
+if [ -n "$FAKE_BRIEF" ]; then echo "$FAKE_BRIEF" | revai context --set; fi
 if [ -n "$FAKE_OUT" ]; then printf '%s' "$FAKE_OUT"; exit 0; fi
 replies=""
 for id in $(revai list --waiting-on agent | cut -d' ' -f1); do
@@ -156,9 +161,8 @@ func TestAgentReplySkipsWhenNothingWaits(t *testing.T) {
 func TestAgentCarriesBriefAndDiscussionBetweenRuns(t *testing.T) {
 	f := newFixture(t, testRemote)
 	script, log := fakeClaude(t, f)
-	f.agentEnv(script, log, "", "FAKE_DISCUSSION=## Decisions")
+	f.agentEnv(script, log, "", "FAKE_DISCUSSION=## Decisions", "FAKE_BRIEF=Mode: explore\nThe brief.")
 	f.newThread("one")
-	f.ok(in("Mode: explore\nThe brief.\n"), "context", "--set")
 	eq(t, runs(f.obj(nil, "agent", "reply"))[0]["discussion"], true)
 	f.agentEnv(script, log, "")
 	f.newThread("two")
@@ -245,6 +249,61 @@ func TestAgentSplitsThread(t *testing.T) {
 	contains(t, note, "- "+opened[0].(string)+" · app.py:2-3\n- "+opened[1].(string)+" · (general)")
 	contains(t, note, "at app.py:9 (app.py has 3 lines; the range ends at 9). Its text:\n\nmisplaced")
 	eq(t, f.obj(in("!"), "reply", src, "--as", "dev")["body"], "polished")
+}
+
+func TestAgentTakesLargePrompts(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	f.agentEnv(script, log, "")
+	f.newThread(strings.Repeat("x", 300_000) + " the end")
+	eq(t, len(runs(f.obj(nil, "agent", "reply"))[0]["replied"].([]any)), 1)
+	contains(t, readLog(t, log), "x the end")
+}
+
+func TestAgentBriefStaysStaleUntilRewritten(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	f.agentEnv(script, log, "")
+	f.ok(in("An old brief.\n"), "context", "--set")
+	for i := range 2 {
+		f.newThread("q")
+		f.ok(nil, "agent", "reply")
+		contains(t, logRuns(t, log)[i], "brief is missing")
+	}
+	f.agentEnv(script, log, "", "FAKE_BRIEF=A new brief.")
+	f.newThread("q")
+	f.ok(nil, "agent", "reply")
+	f.newThread("q")
+	f.ok(nil, "agent", "reply")
+	contains(t, logRuns(t, log)[3], "<brief>\nA new brief.\n</brief>")
+}
+
+func TestAgentDoesNotGetBitbucketToken(t *testing.T) {
+	f := newFixture(t, testRemote)
+	script, log := fakeClaude(t, f)
+	f.agentEnv(script, log, "", "BITBUCKET_READ_TOKEN=secret")
+	f.newThread("q")
+	f.ok(nil, "agent", "reply")
+	contains(t, readLog(t, log), "TOKEN=\n")
+}
+
+func TestAgentUsesPullRequestTarget(t *testing.T) {
+	f, fb := newAuditFixture(t)
+	script, log := fakeClaude(t, f)
+	f.agentEnv(script, log, "", "FAKE_BRIEF=The brief.")
+	f.newThread("q")
+	f.ok(nil, "agent", "reply")
+	contains(t, logRuns(t, log)[0], "git diff main...HEAD")
+
+	fb.target = "release/1.2"
+	f.ok(nil, "sync")
+	f.newThread("q")
+	contains(t, f.fails(nil, "agent", "reply"), "target branch release/1.2 is not in this clone")
+
+	f.git("update-ref", "refs/remotes/origin/release/1.2", "main")
+	f.ok(nil, "agent", "reply")
+	contains(t, logRuns(t, log)[1], "git diff origin/release/1.2...HEAD")
+	eq(t, f.obj(nil, "status")["base"], "origin/release/1.2")
 }
 
 func TestAgentPRMode(t *testing.T) {

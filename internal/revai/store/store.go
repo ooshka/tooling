@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
@@ -174,6 +175,19 @@ func (r Review) Context() (string, error) {
 		return "", nil
 	}
 	return string(data), err
+}
+
+// ContextWritten is when the brief was last written, or the zero time when
+// there is none.
+func (r Review) ContextWritten() (time.Time, error) {
+	info, err := os.Stat(r.ContextPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
 }
 
 func (r Review) SetContext(text string) error {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ooshka/tooling/internal/revai/agent"
+	"github.com/ooshka/tooling/internal/revai/bitbucket"
 	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
 	"github.com/ooshka/tooling/internal/revai/reanchor"
@@ -58,7 +59,7 @@ func OSEnv() Env {
 		Claude: os.Getenv("REVAI_CLAUDE"), Model: os.Getenv("REVAI_AGENT_MODEL"), Effort: os.Getenv("REVAI_AGENT_EFFORT"),
 		Environ:        os.Environ(),
 		BitbucketURL:   os.Getenv("BITBUCKET_URL"),
-		BitbucketToken: os.Getenv("BITBUCKET_READ_TOKEN"),
+		BitbucketToken: os.Getenv(bitbucket.EnvToken),
 	}
 }
 
