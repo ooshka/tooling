@@ -122,35 +122,47 @@ func runOnce(r store.Review, k kind, ids []string, opts Options) (Result, error)
 		in.Threads = append(in.Threads, t)
 	}
 
-	out, err := invoke(r, k, prompt(k, in), opts)
-	if err != nil {
-		return res, err
-	}
+	out, runErr := invoke(r, k, prompt(k, in), opts)
 	res.Session, res.Cost, res.IsError, res.Result = out.SessionID, out.TotalCostUSD, out.IsError, out.Result
+	if out.SessionID != "" {
+		// The run is paid for whether or not its answer can be used.
+		written, err := r.ContextWritten()
+		if err != nil {
+			return res, err
+		}
+		briefHead := meta.Head
+		if !written.Equal(briefWritten) {
+			briefHead = head
+		}
+		if res.TotalCost, err = recordRun(r, out, briefHead); err != nil {
+			return res, err
+		}
+	}
+	if runErr != nil {
+		return res, runErr
+	}
 	if k.answer != nil && !res.IsError {
 		if err := k.answer.apply(r, in, out, &res); err != nil {
 			return res, err
 		}
 	}
+	return res, nil
+}
 
-	if meta, err = r.Meta(); err != nil {
-		return res, err
+// recordRun adds a run to the review's agent spend, with the commit its brief
+// describes, and returns the review's total cost.
+func recordRun(r store.Review, out claudeOutput, briefHead *string) (float64, error) {
+	meta, err := r.Meta()
+	if err != nil {
+		return 0, err
 	}
 	spent := store.Session{ID: out.SessionID, Cost: out.TotalCostUSD, Runs: 1}
 	if meta.Session != nil {
 		spent.Cost += meta.Session.Cost
 		spent.Runs += meta.Session.Runs
 	}
-	res.TotalCost = spent.Cost
-	meta.Session = &spent
-	written, err := r.ContextWritten()
-	if err != nil {
-		return res, err
-	}
-	if !written.Equal(briefWritten) {
-		meta.Head = head
-	}
-	return res, r.SaveMeta(meta)
+	meta.Session, meta.Head = &spent, briefHead
+	return spent.Cost, r.SaveMeta(meta)
 }
 
 // saveDiscussion replaces the discussion record unless text is nil or blank.

@@ -32,10 +32,10 @@ func TestMain(m *testing.M) {
 
 // fakeClaude writes a stand-in for `claude`. It logs its arguments, prompt
 // and environment, sleeps $FAKE_SLEEP seconds and saves $FAKE_BRIEF as the
-// brief when set. It then prints $FAKE_OUT when
-// set, or else a successful answer replying "answer" to every thread waiting
-// on the agent, with $FAKE_DISCUSSION as the discussion record (null when
-// unset).
+// brief when set. When $FAKE_OUT is set it prints that and exits with
+// $FAKE_EXIT, 0 when unset. Otherwise it prints a successful answer replying
+// "answer" to every thread waiting on the agent, with $FAKE_DISCUSSION as the
+// discussion record (null when unset).
 func fakeClaude(t *testing.T, f *fixture) (script, log string) {
 	t.Helper()
 	log = filepath.Join(f.tmp, "claude.log")
@@ -52,7 +52,7 @@ func fakeClaude(t *testing.T, f *fixture) (script, log string) {
 } >> "$FAKE_LOG"
 if [ -n "$FAKE_SLEEP" ]; then sleep "$FAKE_SLEEP"; fi
 if [ -n "$FAKE_BRIEF" ]; then echo "$FAKE_BRIEF" | revai context --set; fi
-if [ -n "$FAKE_OUT" ]; then printf '%s' "$FAKE_OUT"; exit 0; fi
+if [ -n "$FAKE_OUT" ]; then printf '%s' "$FAKE_OUT"; exit "${FAKE_EXIT:-0}"; fi
 replies=""
 for id in $(revai list --waiting-on agent | cut -d' ' -f1); do
   replies="$replies${replies:+,}{\"thread\":\"$id\",\"body\":\"answer\"}"
@@ -339,6 +339,11 @@ func TestAgentFailures(t *testing.T) {
 	f.agentEnv(script, log, `{"session_id":"s2","total_cost_usd":0.1,"is_error":false,"result":"I replied."}`)
 	contains(t, f.fails(nil, "agent", "reply"), "not valid JSON: I replied.")
 	eq(t, len(f.list("--waiting-on", "agent")), 1)
+	eq(t, f.obj(nil, "status")["session"], map[string]any{"id": "s2", "cost": 0.2, "runs": 2})
+
+	f.agentEnv(script, log, `{"session_id":"s3","total_cost_usd":0.1,"is_error":true,"result":"overloaded"}`, "FAKE_EXIT=1")
+	contains(t, f.fails(nil, "agent", "reply"), "overloaded")
+	eq(t, f.obj(nil, "status")["session"].(map[string]any)["runs"], 3)
 
 	f.claude = filepath.Join(f.tmp, "missing")
 	contains(t, f.fails(nil, "agent", "reply"), "could not run")

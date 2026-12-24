@@ -96,7 +96,8 @@ func clip(s string) string {
 	return s
 }
 
-// invoke runs one agent session for a request of kind k.
+// invoke runs one agent session for a request of kind k. A session that fails
+// after reporting what it cost returns that report with the error.
 func invoke(r store.Review, k kind, prompt string, opts Options) (claudeOutput, error) {
 	claude := opts.Claude
 	if claude == "" {
