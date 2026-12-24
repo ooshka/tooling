@@ -116,12 +116,14 @@ type Meta struct {
 
 // PR is the pull request a review belongs to, as last seen on the remote.
 type PR struct {
-	ID     int    `json:"id"`
-	Title  string `json:"title"`
-	State  string `json:"state"`
-	URL    string `json:"url"`
-	From   string `json:"from"`
-	To     string `json:"to"`
+	ID    int    `json:"id"`
+	Title string `json:"title"`
+	State string `json:"state"`
+	URL   string `json:"url"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+	// Head is the PR's latest commit.
+	Head   string `json:"head,omitempty"`
 	Synced string `json:"synced"`
 }
 

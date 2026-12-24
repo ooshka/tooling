@@ -131,7 +131,7 @@ func syncRemote(c *ctx, r *store.Review) (*remoteReport, error) {
 		meta.Branch = strings.TrimPrefix(pr.FromRef.ID, "refs/heads/")
 	}
 	meta.PR = &store.PR{ID: pr.ID, Title: pr.Title, State: pr.State, URL: pr.URL(),
-		From: pr.FromRef.DisplayID, To: pr.ToRef.DisplayID, Synced: model.Now()}
+		From: pr.FromRef.DisplayID, To: pr.ToRef.DisplayID, Head: pr.FromRef.LatestCommit, Synced: model.Now()}
 	if err := r.SaveMeta(meta); err != nil {
 		return nil, err
 	}
@@ -213,6 +213,11 @@ func (p *poster) postThread(r store.Review, id string) ([]postResult, error) {
 			m.Send.State, m.Send.RemoteID, m.Send.Error = "posted", &posted.ID, nil
 			if t.Remote == nil {
 				t.Remote = &model.Remote{CommentID: posted.ID, Version: posted.Version, State: "open"}
+				t.Audit = &model.Audit{SHA: p.pr.FromRef.LatestCommit}
+				if t.Anchor != nil {
+					b := *t.Anchor
+					t.Baseline = &b
+				}
 			}
 			res.State, res.RemoteID = "posted", &posted.ID
 			results = append(results, res)

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ooshka/tooling/internal/revai/agent"
+	"github.com/ooshka/tooling/internal/revai/gitx"
 	"github.com/ooshka/tooling/internal/revai/model"
 	"github.com/ooshka/tooling/internal/revai/reanchor"
 	"github.com/ooshka/tooling/internal/revai/store"
@@ -91,6 +92,7 @@ func commands() []command {
 			{name: "waiting-on", value: true, choices: model.LocalAuthors},
 			{name: "path", value: true},
 			{name: "origin", value: true, choices: model.Origins},
+			{name: "verdict", value: true, choices: model.Verdicts},
 			{name: "all"},
 		}, cmdList, false},
 		{"show", "show THREAD or --all", []flagSpec{{name: "all"}}, cmdShow, false},
@@ -111,7 +113,7 @@ func commands() []command {
 		{"sync", "pull the PR's comments and re-place local threads", []flagSpec{{name: "local"}}, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
 		{"focus", "print the developer's focus for the agent; --set replaces it from stdin, --clear removes it", []flagSpec{{name: "set"}, {name: "clear"}}, cmdFocus, true},
-		{"agent", "agent review|reply|cancel|reset: run or stop the review agent, or forget its brief and discussion", []flagSpec{
+		{"agent", "agent review|reply|audit|cancel|reset: run or stop the review agent, or forget its brief and discussion", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
 		{"clear", "delete the review and all its threads; asks unless --yes", []flagSpec{{name: "yes"}}, cmdClear, true},
@@ -241,6 +243,7 @@ type summary struct {
 	Remote     *model.Remote `json:"remote"`
 	WaitingOn  *string       `json:"waiting_on"`
 	Stage      string        `json:"stage"`
+	Verdict    *string       `json:"verdict"`
 	Messages   int           `json:"messages"`
 	Queued     int           `json:"queued"`
 	Failed     int           `json:"failed"`
@@ -258,6 +261,9 @@ func summarize(t model.Thread, run *agent.State) summary {
 	if w := t.WaitingOn(); w != "" {
 		s.WaitingOn = &w
 	}
+	if v := t.Verdict(); v != "" {
+		s.Verdict = &v
+	}
 	if len(t.Messages) > 0 {
 		first, last := t.Messages[0], t.Messages[len(t.Messages)-1]
 		s.FirstLine, _, _ = strings.Cut(first.Body, "\n")
@@ -270,6 +276,9 @@ func stateLabel(t model.Thread) string {
 	parts := []string{t.Status}
 	if w := t.WaitingOn(); w != "" {
 		parts = append(parts, "waiting on "+w)
+	}
+	if v := t.Verdict(); v != "" {
+		parts = append(parts, strings.ReplaceAll(v, "_", " "))
 	}
 	if q := t.Sends("queued"); q > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", q))
@@ -284,6 +293,9 @@ func renderThread(t model.Thread) string {
 	lines := []string{fmt.Sprintf("thread %s [%s] %s — %s", t.ID, t.Origin, t.Location(), stateLabel(t))}
 	if t.From != "" {
 		lines = append(lines, "split from "+t.From)
+	}
+	if b := t.Baseline; b != nil && b.SHA != nil && (t.Anchor == nil || t.Anchor.SHA == nil || *b.SHA != *t.Anchor.SHA) {
+		lines = append(lines, fmt.Sprintf("written about %s at %.10s", b, *b.SHA))
 	}
 	for _, m := range t.Messages {
 		visibility := "private"
@@ -329,6 +341,10 @@ func cmdStatus(c *ctx) error {
 	if err != nil {
 		return err
 	}
+	verdicts := map[string]int{}
+	for _, v := range model.Verdicts {
+		verdicts[v] = 0
+	}
 	stages := map[string]int{}
 	for _, s := range model.Stages {
 		stages[s] = 0
@@ -336,6 +352,9 @@ func cmdStatus(c *ctx) error {
 	for _, t := range threads {
 		counts[t.Status]++
 		stages[t.Stage(run.Pending(t))]++
+		if v := t.Verdict(); v != "" {
+			verdicts[v]++
+		}
 		if w := t.WaitingOn(); w != "" {
 			counts["waiting_on_"+w]++
 		}
@@ -345,7 +364,7 @@ func cmdStatus(c *ctx) error {
 	data := map[string]any{
 		"review": r.Key, "path": r.Path, "exists": r.Exists(), "agent": run,
 		"base": meta.Base, "head": meta.Head, "pr": meta.PR, "session": meta.Session,
-		"counts": counts, "stages": stages,
+		"counts": counts, "stages": stages, "verdicts": verdicts,
 	}
 	spend := "-"
 	if meta.Session != nil && meta.Session.Runs > 0 {
@@ -358,6 +377,7 @@ func cmdStatus(c *ctx) error {
 			counts["threads"], counts["open"], counts["resolved"], counts["orphaned"]),
 		fmt.Sprintf("stages   %d on dev, %d on agent, %d ready to post, %d done",
 			stages[model.StageDev], stages[model.StageAgent], stages[model.StageReady], stages[model.StageDone]),
+		fmt.Sprintf("audited  %d addressed, %d need work", verdicts[model.VerdictAddressed], verdicts[model.VerdictNeedsWork]),
 		fmt.Sprintf("sends    %d queued, %d failed", counts["queued"], counts["failed"]),
 		"spend    " + spend,
 		"agent    " + describeRun(run),
@@ -390,6 +410,7 @@ func cmdList(c *ctx) error {
 		switch {
 		case !c.args.has("all") && t.Status == "resolved":
 		case c.args.has("waiting-on") && t.WaitingOn() != c.args.get("waiting-on"):
+		case c.args.has("verdict") && t.Verdict() != c.args.get("verdict"):
 		case c.args.has("origin") && t.Origin != c.args.get("origin"):
 		case path != "" && (t.Anchor == nil || t.Anchor.Path != path):
 		default:
@@ -660,7 +681,7 @@ func cmdFocus(c *ctx) error {
 }
 
 func cmdAgent(c *ctx) error {
-	what, err := c.onePositional("review, reply, cancel or reset")
+	what, err := c.onePositional("review, reply, audit, cancel or reset")
 	if err != nil {
 		return err
 	}
@@ -688,9 +709,9 @@ func cmdAgent(c *ctx) error {
 			return errorf("the agent is not running")
 		}
 		return c.emit(map[string]any{"cancelled": st}, "cancelled the agent's "+string(st.Request)+" run")
-	case "review", "reply":
+	case "review", "reply", "audit":
 	default:
-		return usageError{"expected review, reply, cancel or reset"}
+		return usageError{"expected review, reply, audit, cancel or reset"}
 	}
 	model := c.args.get("model")
 	if model == "" {
@@ -704,6 +725,8 @@ func cmdAgent(c *ctx) error {
 	switch {
 	case out.Cancelled:
 		text = append(text, "cancelled")
+	case len(out.Runs) == 0 && what == "audit":
+		text = append(text, "no threads to audit")
 	case len(out.Runs) == 0:
 		text = append(text, "no threads are waiting on the agent")
 	}
@@ -712,9 +735,20 @@ func cmdAgent(c *ctx) error {
 		if len(res.Opened) > 0 {
 			text = append(text, "opened: "+strings.Join(res.Opened, " "))
 		}
+		for _, l := range []struct {
+			name string
+			ids  []string
+		}{{"addressed", res.Addressed}, {"needs work", res.NeedsWork}, {"untouched", res.Untouched}} {
+			if len(l.ids) > 0 {
+				text = append(text, l.name+": "+strings.Join(l.ids, " "))
+			}
+		}
 		if len(res.Unanswered) > 0 {
 			text = append(text, "unanswered: "+strings.Join(res.Unanswered, " "))
 		}
+	}
+	if len(out.Held) > 0 {
+		text = append(text, "left to you, waiting on the agent or with unposted sends: "+strings.Join(out.Held, " "))
 	}
 	if err := c.emit(out, strings.Join(text, "\n")); err != nil {
 		return err
@@ -783,5 +817,57 @@ func cmdSync(c *ctx) error {
 	}
 	text = append(text, fmt.Sprintf("local: %d moved, %d restored, %d orphaned, %d unchanged",
 		len(rep.Moved), len(rep.Restored), len(rep.Orphaned), rep.Unchanged))
-	return c.emit(map[string]any{"review": r.Key, "remote": remote, "local": rep}, strings.Join(text, "\n"))
+	audit, err := unaudited(r)
+	if err != nil {
+		return err
+	}
+	if audit != nil {
+		text = append(text, audit.text()...)
+	}
+	return c.emit(map[string]any{"review": r.Key, "remote": remote, "local": rep, "audit": audit}, strings.Join(text, "\n"))
+}
+
+// auditReport says what `revai agent audit` has to do at the checked out
+// commit.
+type auditReport struct {
+	Head string `json:"head"`
+	// PRHead is the PR's latest commit; an audit needs it checked out.
+	PRHead string `json:"pr_head"`
+	// Threads are the ones on the PR not yet checked against Head.
+	Threads []string `json:"threads"`
+}
+
+func (a auditReport) text() []string {
+	switch {
+	case a.Head != a.PRHead:
+		return []string{fmt.Sprintf("warning: the checkout is at %.10s but the PR's latest commit is %.10s; "+
+			"threads are placed on the checkout. Pull or push, then sync again", a.Head, a.PRHead)}
+	case len(a.Threads) > 0:
+		return []string{fmt.Sprintf("audit: %d threads on the PR not checked against %.10s; run `revai agent audit`",
+			len(a.Threads), a.Head)}
+	}
+	return nil
+}
+
+// unaudited is nil when the review has no PR whose latest commit is known.
+func unaudited(r store.Review) (*auditReport, error) {
+	meta, err := r.Meta()
+	if err != nil {
+		return nil, err
+	}
+	head := gitx.HeadSHA(r.RepoRoot)
+	if meta.PR == nil || meta.PR.Head == "" || head == nil {
+		return nil, nil
+	}
+	all, err := r.Threads()
+	if err != nil {
+		return nil, err
+	}
+	rep := &auditReport{Head: *head, PRHead: meta.PR.Head, Threads: []string{}}
+	for _, t := range all {
+		if t.NeedsAudit(*head) {
+			rep.Threads = append(rep.Threads, t.ID)
+		}
+	}
+	return rep, nil
 }

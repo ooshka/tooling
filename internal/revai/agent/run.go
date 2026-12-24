@@ -29,11 +29,14 @@ func (s *State) Pending(t model.Thread) bool {
 	return s != nil && slices.Contains(s.Threads, t.ID)
 }
 
-// Outcome is what one `revai agent review|reply` invocation did.
+// Outcome is what one `revai agent review|reply|audit` invocation did.
 type Outcome struct {
 	// Cancelled: the run was stopped by `revai agent cancel`.
 	Cancelled bool     `json:"cancelled"`
 	Runs      []Result `json:"runs"`
+	// Held lists the threads an audit left out because they wait on the agent
+	// or have unposted sends, though the code may have changed under them.
+	Held []string `json:"held,omitempty"`
 }
 
 func statePath(r store.Review) string { return filepath.Join(r.Path, "agent.json") }
@@ -124,10 +127,10 @@ func waitingOnAgent(r store.Review) ([]string, error) {
 	return ids, nil
 }
 
-// Run asks the review's agent to review the change or reply to every thread
-// waiting on it. Only one run is active per review: a request made while one
+// Run asks the review's agent to review the change, reply to every thread
+// waiting on it, or audit the threads on the PR. Only one run is active per review: a request made while one
 // is running is refused, and the developer asks again once it finishes. A
-// reply run with no thread waiting does nothing.
+// reply or audit run with no thread to work on does nothing.
 func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	out := Outcome{Runs: []Result{}}
 	if err := r.Ensure(); err != nil {
@@ -148,13 +151,17 @@ func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	opts.Signals = sigs
 
 	ids := []string{}
-	if req == Reply {
-		if ids, err = waitingOnAgent(r); err != nil {
-			return out, err
-		}
-		if len(ids) == 0 {
-			return out, nil
-		}
+	switch req {
+	case Reply:
+		ids, err = waitingOnAgent(r)
+	case Audit:
+		ids, out.Held, err = toAudit(r)
+	}
+	if err != nil {
+		return out, err
+	}
+	if req != Review && len(ids) == 0 {
+		return out, nil
 	}
 	err = withState(r, func(*State) *State {
 		return &State{PID: os.Getpid(), Request: req, StartedAt: model.Now(), Threads: ids}

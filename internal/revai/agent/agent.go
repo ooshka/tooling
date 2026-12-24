@@ -69,15 +69,17 @@ var DisallowedTools = []string{
 	"Bash(revai agent:*)", "Bash(revai focus:*)", "Bash(revai post:*)", "Bash(revai resolve:*)", "Bash(revai reopen:*)",
 }
 
-// replyDisallowed keeps a reply run from writing threads: its replies come
-// back in its answer and revai records them.
-var replyDisallowed = []string{"Bash(revai new:*)", "Bash(revai reply:*)"}
+// answerDisallowed keeps a reply or audit run from writing threads: what it
+// has to say comes back in its answer and revai records it.
+var answerDisallowed = []string{"Bash(revai new:*)", "Bash(revai reply:*)"}
 
 type Request string
 
 const (
 	Review Request = "review"
 	Reply  Request = "reply"
+	// Audit checks the threads on the PR against its latest commit.
+	Audit Request = "audit"
 )
 
 type Options struct {
@@ -98,11 +100,15 @@ type Result struct {
 	IsError   bool    `json:"is_error"`
 	Result    string  `json:"result"`
 	// Replied lists the threads a reply run answered; Unanswered the threads
-	// it was given and left waiting.
+	// a reply or audit run was given and left as they were.
 	Replied    []string `json:"replied,omitempty"`
 	Unanswered []string `json:"unanswered,omitempty"`
 	// Opened lists the threads a reply run split out of the ones it answered.
 	Opened []string `json:"opened,omitempty"`
+	// An audit run's verdict on each thread.
+	Addressed []string `json:"addressed,omitempty"`
+	NeedsWork []string `json:"needs_work,omitempty"`
+	Untouched []string `json:"untouched,omitempty"`
 	// Discussion: the run rewrote the discussion record.
 	Discussion bool `json:"discussion,omitempty"`
 }
@@ -133,8 +139,8 @@ type claudeOutput struct {
 	StructuredOutput json.RawMessage `json:"structured_output"`
 }
 
-// runOnce makes one request in a new agent session. A reply run answers the
-// threads in ids. The caller holds the run lock.
+// runOnce makes one request in a new agent session. A reply or audit run is
+// about the threads in ids. The caller holds the run lock.
 func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, error) {
 	mode, base := Mode(r.RepoRoot)
 	if req == Review && mode == "explore" {
@@ -158,7 +164,7 @@ func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, e
 		return res, err
 	}
 	head := gitx.HeadSHA(r.RepoRoot)
-	in := Input{Request: req, Mode: mode, Base: base, Repo: r.RepoRoot, Brief: brief, Focus: focus, Discussion: discussion,
+	in := Input{Request: req, Mode: mode, Base: base, Repo: r.RepoRoot, Head: head, Brief: brief, Focus: focus, Discussion: discussion,
 		BriefStale: brief == "" || meta.Head == nil || head == nil || *meta.Head != *head}
 	for _, id := range ids {
 		t, err := r.Load(id)
@@ -173,8 +179,14 @@ func runOnce(r store.Review, req Request, ids []string, opts Options) (Result, e
 		return res, err
 	}
 	res.Session, res.Cost, res.IsError, res.Result = out.SessionID, out.TotalCostUSD, out.IsError, out.Result
-	if !res.IsError && req == Reply {
-		if err := apply(r, ids, out, &res); err != nil {
+	if !res.IsError {
+		switch req {
+		case Reply:
+			err = apply(r, ids, out, &res)
+		case Audit:
+			err = applyAudit(r, in.Threads, *head, out, &res)
+		}
+		if err != nil {
 			return res, err
 		}
 	}
@@ -243,12 +255,8 @@ func newThread(r store.Review, n NewThread) (model.Thread, error) {
 // its replies because a bare `!` sends the last message.
 func apply(r store.Review, ids []string, out claudeOutput, res *Result) error {
 	var ans Answer
-	raw := out.StructuredOutput
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(unfence(out.Result))
-	}
-	if err := json.Unmarshal(raw, &ans); err != nil {
-		return Error{"agent answer is not valid JSON: " + clip(out.Result)}
+	if err := decode(out, &ans); err != nil {
+		return err
 	}
 	res.Result = ans.Summary
 	given := map[string]bool{}
@@ -315,12 +323,30 @@ func apply(r store.Review, ids []string, out claudeOutput, res *Result) error {
 			res.Unanswered = append(res.Unanswered, id)
 		}
 	}
-	if ans.Discussion != nil && strings.TrimSpace(*ans.Discussion) != "" {
-		if err := r.SetDiscussion(strings.TrimRight(*ans.Discussion, "\n") + "\n"); err != nil {
-			return err
-		}
-		res.Discussion = true
+	return saveDiscussion(r, ans.Discussion, res)
+}
+
+// decode reads a run's structured answer into ans.
+func decode(out claudeOutput, ans any) error {
+	raw := out.StructuredOutput
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage(unfence(out.Result))
 	}
+	if err := json.Unmarshal(raw, ans); err != nil {
+		return Error{"agent answer is not valid JSON: " + clip(out.Result)}
+	}
+	return nil
+}
+
+// saveDiscussion replaces the discussion record unless text is nil or blank.
+func saveDiscussion(r store.Review, text *string, res *Result) error {
+	if text == nil || strings.TrimSpace(*text) == "" {
+		return nil
+	}
+	if err := r.SetDiscussion(strings.TrimRight(*text, "\n") + "\n"); err != nil {
+		return err
+	}
+	res.Discussion = true
 	return nil
 }
 
@@ -365,9 +391,9 @@ func invoke(r store.Review, req Request, prompt string, opts Options) (claudeOut
 	args = append(args, AllowedTools...)
 	args = append(args, "--disallowedTools")
 	args = append(args, DisallowedTools...)
-	if req == Reply {
-		args = append(args, replyDisallowed...)
-		args = append(args, "--json-schema", AnswerSchema)
+	if schema := answerSchema(req); schema != "" {
+		args = append(args, answerDisallowed...)
+		args = append(args, "--json-schema", schema)
 	}
 	args = append(args, "--", prompt)
 

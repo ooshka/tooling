@@ -114,7 +114,7 @@ func Import(r store.Review, roots []bitbucket.Comment, user string) (Report, err
 		id, ok := linked[c.ID]
 		if !ok {
 			t := model.Thread{ID: messageID(c.ID), Origin: "remote", Anchor: anchorOf(c),
-				Status: "open", Remote: remoteOf(c), Messages: remote}
+				Baseline: anchorOf(c), Status: "open", Remote: remoteOf(c), Messages: remote}
 			if c.ThreadResolved {
 				t.Status = "resolved"
 			}
@@ -135,7 +135,7 @@ func Import(r store.Review, roots []bitbucket.Comment, user string) (Report, err
 			}
 			t.Remote = next
 			if t.Origin == "remote" {
-				t.Anchor = anchorOf(c)
+				t.MoveTo(anchorOf(c))
 			}
 			t.Messages = merge(t.Messages, remote)
 			if encode(*t) != before {

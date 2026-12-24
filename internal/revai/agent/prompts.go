@@ -60,6 +60,7 @@ type Input struct {
 	Request    Request
 	Mode, Base string
 	Repo       string
+	Head       *string
 	Brief      string
 	// Focus is the developer's direction for the review, if any.
 	Focus string
@@ -67,7 +68,7 @@ type Input struct {
 	// rewrites it first.
 	BriefStale bool
 	Discussion string
-	// Threads are the threads a reply run answers.
+	// Threads are the threads a reply run answers or an audit run checks.
 	Threads []model.Thread
 }
 
@@ -76,11 +77,7 @@ type Input struct {
 func Prompt(in Input) string {
 	var b strings.Builder
 	b.WriteString(preamble)
-	name := "reply"
-	if in.Request == Review {
-		name = "review"
-	}
-	b.WriteString("\n<instructions>\n" + instruction(name) + "</instructions>\n")
+	b.WriteString("\n<instructions>\n" + instruction(string(in.Request)) + "</instructions>\n")
 
 	if in.BriefStale {
 		brief := prBrief
@@ -106,6 +103,10 @@ func Prompt(in Input) string {
 		b.WriteString("\nReview the change.\n")
 		return b.String()
 	}
+	if in.Request == Audit {
+		writeAudit(&b, in)
+		return b.String()
+	}
 	b.WriteString("\n<threads>\n")
 	for _, t := range in.Threads {
 		b.WriteString(renderThread(t, in.Repo))
@@ -127,14 +128,18 @@ func renderThread(t model.Thread, repo string) string {
 	if code := excerpt(t.Anchor, repo); code != "" {
 		b.WriteString("\n```\n" + code + "```\n")
 	}
+	writeMessages(&b, t)
+	return b.String()
+}
+
+func writeMessages(b *strings.Builder, t model.Thread) {
 	for _, m := range t.Messages {
 		kind := m.Kind
 		if m.Send != nil {
 			kind = "send, " + m.Send.State
 		}
-		fmt.Fprintf(&b, "\n**%s** (%s):\n%s\n", m.Author, kind, strings.TrimRight(m.Body, "\n"))
+		fmt.Fprintf(b, "\n**%s** (%s):\n%s\n", m.Author, kind, strings.TrimRight(m.Body, "\n"))
 	}
-	return b.String()
 }
 
 // excerptMargin is how many lines around an anchor the agent sees inline.
@@ -156,7 +161,12 @@ func excerpt(a *model.Anchor, repo string) string {
 	if err != nil {
 		return ""
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	return numbered(string(data), a)
+}
+
+// numbered is the lines of a in text with some context, marked and numbered.
+func numbered(text string, a *model.Anchor) string {
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 	from, to := max(a.Start-excerptMargin, 1), min(a.End+excerptMargin, len(lines))
 	var b strings.Builder
 	for i := from; i <= to; i++ {
@@ -167,6 +177,18 @@ func excerpt(a *model.Anchor, repo string) string {
 		fmt.Fprintf(&b, "%s%5d  %s\n", mark, i, lines[i-1])
 	}
 	return b.String()
+}
+
+// answerSchema is the JSON Schema a request's final answer is held to, or ""
+// when its answer is free text.
+func answerSchema(req Request) string {
+	switch req {
+	case Reply:
+		return AnswerSchema
+	case Audit:
+		return AuditSchema
+	}
+	return ""
 }
 
 // AnswerSchema is the JSON Schema of a reply run's final answer.

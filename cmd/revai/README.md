@@ -61,6 +61,9 @@ Thread
   messages      [Message]
   read_through  id of the last message the developer has seen
   from          id of the thread this one was split out of, if any
+  baseline      anchor of the code the thread was written about, once it has moved or
+                been posted
+  audit         { sha, verdict: addressed|needs_work, message } of the last check
 
 Message
   id
@@ -89,6 +92,11 @@ Message
   - `agent`: it waits on the agent, or the active run is answering it.
   - `ready`: nobody's turn, with sends queued for `revai post`.
   - `done`: resolved, or nothing left to say or post.
+
+- An audit's **verdict** says why a thread is the developer's turn; it is not
+  a stage. `revai list --json` gives it as `verdict` only while the message
+  that carries it is the thread's last and the thread is not resolved, so any
+  answer ends it.
 
 ### Sends
 
@@ -146,7 +154,7 @@ overrides the review; a bare PR number selects `pr-<number>`.
 
 ```
 revai status                                   current review, counts, agent run
-revai list [--waiting-on agent|dev] [--path P] [--origin O] [--all]
+revai list [--waiting-on agent|dev] [--path P] [--origin O] [--verdict V] [--all]
 revai show THREAD | --all                      rendered thread(s)
 revai new [--path P --lines A-B [--side old]] [--as agent] [--now] < body
 revai reply THREAD --as dev|agent [--now] < body
@@ -157,7 +165,7 @@ revai sync [--local]                           re-place local threads and pull t
 revai post [--dry-run]                         post queued and failed sends
 revai context [--set]                          the agent's brief (stdin with --set)
 revai focus [--set|--clear]                    your direction for the agent, in every prompt (stdin with --set)
-revai agent review|reply|cancel|reset          run or stop the agent; reset forgets
+revai agent review|reply|audit|cancel|reset    run or stop the agent; reset forgets
                                                its brief and discussion
 revai clear [--yes]                            delete the review; asks unless --yes
 ```
@@ -175,6 +183,12 @@ Sync runs only on request, never on a schedule.
   `git diff -U0 <sha>`, keeping the lines that survived, and uses that to
   choose among several snippet matches. A placed thread gets a fresh snippet
   and sha.
+- Placing a thread leaves its `baseline` alone: `anchor` is where the code is
+  now, `baseline` what the thread was written about. Posting a thread sets the
+  baseline to the code it was posted on; a remote thread's is the anchor it was
+  first imported with.
+- Sync reports the threads on the PR not yet checked against HEAD, and warns
+  when the checkout is not the PR's latest commit. It never runs the agent.
 - An open thread that cannot be placed becomes `orphaned`; an orphaned thread
   that can be placed again reopens. Resolved threads move but keep their
   status. Old-side and general threads are left alone.
@@ -208,7 +222,7 @@ Sync runs only on request, never on a schedule.
 
 ## Agent
 
-- `revai agent review|reply` runs a request in a new `claude -p` session; the
+- `revai agent review|reply|audit` runs a request in a new `claude -p` session; the
   running cost of every run is kept in `review.json`. Nothing carries over
   between runs except what revai puts in the prompt:
   - `context.md`, the brief of the change. A run writes it first when it is
@@ -230,8 +244,24 @@ Sync runs only on request, never on a schedule.
   revai opens them and lists them in the original thread, ahead of the
   agent's replies so that a bare `!` there still sends the last reply. The
   text of one that cannot be placed is kept in that list.
+- An audit run follows a push: pull, `revai sync`, `revai agent audit`. It
+  covers the unresolved threads on the PR not yet checked against HEAD, giving
+  the agent each thread's baseline code, the code there now and the diff
+  between them. The agent returns a verdict per thread and revai records it:
+  - `addressed`: a message explaining what changed and why that settles the
+    thread. The developer reads it and resolves the thread; the audit never
+    does.
+  - `needs_work`: what is still missing, then a follow-up for the author as
+    the last message, so a bare `!` sends it.
+  - `untouched`: no message; an earlier verdict stands.
+
+  Threads waiting on the agent or with unposted sends are left alone and
+  reported as held, as are unposted drafts written for older code. An orphaned
+  thread is re-anchored when the agent finds where its code went. An audit
+  re-places local threads first, and refuses to run unless HEAD is the PR's
+  latest commit as of the last sync.
 - One run per review is active at a time; a request made during a run is
-  refused. A reply run with no thread waiting does nothing.
+  refused. A reply or audit run with no thread to work on does nothing.
 - `revai list` marks threads the active run will answer as `pending`, and
   `revai status` reports the run. `revai agent cancel` stops the run and the
   agent's own commands. `revai agent reset` deletes the brief and the
@@ -247,6 +277,8 @@ Sync runs only on request, never on a schedule.
   - **reply:** answer every thread in the batch and keep the discussion
     record. When asked to polish, reply with only the comment text, ready to
     post; anything else goes in a separate reply before it.
+  - **audit:** judge whether the pushed code settles each thread, and explain
+    the change to the developer.
 - The agent never replies to remote messages on its own; it joins a remote
   thread only when the developer writes a private message there.
 - `claude` can be overridden with `$REVAI_CLAUDE`. The agent uses the default
@@ -278,7 +310,9 @@ Sync runs only on request, never on a schedule.
   window, as a reply of `!` does. It refuses a message that is already queued
   or on the PR, or that arrived after the thread was drawn.
 - The agent runs only on request: `<leader>ma` asks it to answer every
-  thread waiting on it, as one batch, and `<leader>mr` to review the change.
+  thread waiting on it, as one batch, `<leader>mr` to review the change and
+  `<leader>mv` to audit the PR's threads after a push. Verdicts show in lists
+  and window titles, and `<leader>mV` lists the addressed threads to resolve.
 - `<leader>mp` (`:ReviewPost`) shows how many sends are queued, asks for
   confirmation, then runs `revai post`. `<leader>mi` shows the queued count.
 

@@ -283,7 +283,7 @@ func TestAgentFailures(t *testing.T) {
 
 	f.claude = filepath.Join(f.tmp, "missing")
 	contains(t, f.fails(nil, "agent", "reply"), "could not run")
-	contains(t, f.fails(nil, "agent", "frob"), "review, reply, cancel or reset")
+	contains(t, f.fails(nil, "agent", "frob"), "review, reply, audit, cancel or reset")
 	contains(t, f.fails(nil, "agent", "review"), "nothing to review")
 	contains(t, f.fails(nil, "agent", "cancel"), "not running")
 }

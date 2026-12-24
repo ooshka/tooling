@@ -181,7 +181,7 @@ func Local(r store.Review) (Report, error) {
 			} else {
 				rep.Moved = append(rep.Moved, Move{t.ID, where(*t.Anchor), where(next), how})
 			}
-			t.Anchor = &next
+			t.MoveTo(&next)
 			return nil
 		})
 		if err != nil {

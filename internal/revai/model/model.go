@@ -64,11 +64,78 @@ type Thread struct {
 	ReadThrough string `json:"read_through,omitempty"`
 	// From is the thread the developer asked to split this one out of.
 	From string `json:"from,omitempty"`
+	// Baseline is the code the thread is about, as it was when the thread
+	// was written or put on the PR. Anchor is where that code is now.
+	Baseline *Anchor `json:"baseline,omitempty"`
+	Audit    *Audit  `json:"audit,omitempty"`
+}
+
+// Audit records the last check of a thread against the PR's code.
+type Audit struct {
+	// SHA is the commit the thread was checked against. A thread put on the
+	// PR counts as checked against the commit it was posted to.
+	SHA string `json:"sha"`
+	// Verdict is what the agent last concluded, in Message; both are empty
+	// when it has had nothing to say.
+	Verdict string `json:"verdict,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// Verdicts of an audit that the developer has to act on.
+const (
+	VerdictAddressed = "addressed"  // the change settles the thread
+	VerdictNeedsWork = "needs_work" // the change was made for the thread but falls short
+)
+
+var Verdicts = []string{VerdictAddressed, VerdictNeedsWork}
+
+// Verdict is the audit's conclusion while it stands: the thread is not
+// resolved and nobody has written since.
+func (t Thread) Verdict() string {
+	if t.Audit == nil || t.Audit.Verdict == "" || t.Status == "resolved" || len(t.Messages) == 0 ||
+		t.Messages[len(t.Messages)-1].ID != t.Audit.Message {
+		return ""
+	}
+	return t.Audit.Verdict
+}
+
+// NeedsAudit reports whether the thread is on the PR and has not been checked
+// against head. A thread waiting on the agent or with unposted sends does
+// not: another message would take the place of the developer's last word.
+func (t Thread) NeedsAudit(head string) bool {
+	return t.unaudited(head) && t.WaitingOn() != "agent" && !t.unposted()
+}
+
+// AuditHeld reports whether head may bear on a thread that NeedsAudit leaves
+// to the developer, including a send written for older code and never posted.
+func (t Thread) AuditHeld(head string) bool {
+	if t.Remote == nil {
+		b := t.Baseline
+		return t.Status != "resolved" && t.unposted() && b != nil && b.SHA != nil && *b.SHA != head
+	}
+	return t.unaudited(head) && !t.NeedsAudit(head)
+}
+
+func (t Thread) unaudited(head string) bool {
+	return t.Remote != nil && t.Status != "resolved" && (t.Audit == nil || t.Audit.SHA != head)
+}
+
+func (t Thread) unposted() bool { return t.Sends("queued")+t.Sends("failed") > 0 }
+
+// MoveTo changes where the thread's code is now, keeping the first anchor it
+// moves from as the baseline.
+func (t *Thread) MoveTo(a *Anchor) {
+	if t.Baseline == nil && t.Anchor != nil {
+		b := *t.Anchor
+		t.Baseline = &b
+	}
+	t.Anchor = a
 }
 
 // Location is where the thread is anchored, for people to read.
-func (t Thread) Location() string {
-	a := t.Anchor
+func (t Thread) Location() string { return t.Anchor.String() }
+
+func (a *Anchor) String() string {
 	if a == nil {
 		return "(general)"
 	}

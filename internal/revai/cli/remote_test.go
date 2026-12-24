@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,7 +18,9 @@ type fakeBitbucket struct {
 	srv        *httptest.Server
 	activities []map[string]any
 	noPR       bool
-	posts      []map[string]any
+	// head replaces the PR's latest commit when set.
+	head  string
+	posts []map[string]any
 }
 
 func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
@@ -50,7 +53,14 @@ func newFakeBitbucket(t *testing.T, f *fixture) *fakeBitbucket {
 			}
 			http.ServeFile(w, r, filepath.Join("..", "bitbucket", "testdata", "find_7332.json"))
 		case repo + "/7332":
-			http.ServeFile(w, r, filepath.Join("..", "bitbucket", "testdata", "pr_7332.json"))
+			data, err := os.ReadFile(filepath.Join("..", "bitbucket", "testdata", "pr_7332.json"))
+			if err != nil {
+				t.Error(err)
+			}
+			if fb.head != "" {
+				data = bytes.ReplaceAll(data, []byte("32cede47470a04c54eb35f655190cc8c43985a4d"), []byte(fb.head))
+			}
+			w.Write(data)
 		case repo + "/7332/comments":
 			var nc map[string]any
 			json.NewDecoder(r.Body).Decode(&nc)
