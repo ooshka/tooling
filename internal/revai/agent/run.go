@@ -37,6 +37,8 @@ type Outcome struct {
 	// Held lists the threads an audit left out because they wait on the agent
 	// or have unposted sends, though the code may have changed under them.
 	Held []string `json:"held,omitempty"`
+	// Idle says why there was no run to make, or is "".
+	Idle string `json:"-"`
 }
 
 func statePath(r store.Review) string { return filepath.Join(r.Path, "agent.json") }
@@ -113,26 +115,17 @@ func Current(r store.Review) (*State, error) {
 	return cur, err
 }
 
-func waitingOnAgent(r store.Review) ([]string, error) {
-	threads, err := r.Threads()
-	if err != nil {
-		return nil, err
-	}
-	ids := []string{}
-	for _, t := range threads {
-		if t.WaitingOn() == "agent" {
-			ids = append(ids, t.ID)
-		}
-	}
-	return ids, nil
-}
-
 // Run asks the review's agent to review the change, reply to every thread
-// waiting on it, or audit the threads on the PR. Only one run is active per review: a request made while one
-// is running is refused, and the developer asks again once it finishes. A
-// reply or audit run with no thread to work on does nothing.
+// waiting on it, or audit the threads on the PR. Only one run is active per
+// review: a request made while one is running is refused, and the developer
+// asks again once it finishes. A request about threads does nothing when no
+// thread needs it.
 func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	out := Outcome{Runs: []Result{}}
+	k, err := kindOf(req)
+	if err != nil {
+		return out, err
+	}
 	if err := r.Ensure(); err != nil {
 		return out, err
 	}
@@ -151,17 +144,16 @@ func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	opts.Signals = sigs
 
 	ids := []string{}
-	switch req {
-	case Reply:
-		ids, err = waitingOnAgent(r)
-	case Audit:
-		ids, out.Held, err = toAudit(r)
-	}
-	if err != nil {
-		return out, err
-	}
-	if req != Review && len(ids) == 0 {
-		return out, nil
+	if k.threads != nil {
+		var selected []string
+		if selected, out.Held, err = k.threads(r); err != nil {
+			return out, err
+		}
+		if len(selected) == 0 {
+			out.Idle = k.idle
+			return out, nil
+		}
+		ids = selected
 	}
 	err = withState(r, func(*State) *State {
 		return &State{PID: os.Getpid(), Request: req, StartedAt: model.Now(), Threads: ids}
@@ -169,7 +161,7 @@ func Run(r store.Review, req Request, opts Options) (Outcome, error) {
 	if err != nil {
 		return out, err
 	}
-	res, runErr := runOnce(r, req, ids, opts)
+	res, runErr := runOnce(r, k, ids, opts)
 	err = withState(r, func(s *State) *State {
 		if s != nil {
 			out.Cancelled = s.Cancelled

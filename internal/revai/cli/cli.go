@@ -114,7 +114,7 @@ func commands() []command {
 		{"sync", "pull the PR's comments and re-place local threads", []flagSpec{{name: "local"}}, cmdSync, true},
 		{"context", "print the agent's brief; --set replaces it from stdin", []flagSpec{{name: "set"}}, cmdContext, false},
 		{"focus", "print the developer's focus for the agent; --set replaces it from stdin, --clear removes it", []flagSpec{{name: "set"}, {name: "clear"}}, cmdFocus, true},
-		{"agent", "agent review|reply|audit|cancel|reset: run or stop the review agent, or forget its brief and discussion", []flagSpec{
+		{"agent", "agent " + agentActions("|", "|") + ": run or stop the review agent, or forget its brief and discussion", []flagSpec{
 			{name: "model", value: true},
 		}, cmdAgent, true},
 		{"clear", "delete the review and all its threads; asks unless --yes", []flagSpec{{name: "yes"}}, cmdClear, true},
@@ -679,94 +679,6 @@ func cmdFocus(c *ctx) error {
 		data = text
 	}
 	return c.emit(map[string]any{"focus": data}, strings.TrimRight(text, "\n"))
-}
-
-func cmdAgent(c *ctx) error {
-	what, err := c.onePositional("review, reply, audit, cancel or reset")
-	if err != nil {
-		return err
-	}
-	r, err := c.review()
-	if err != nil {
-		return err
-	}
-	switch what {
-	case "reset":
-		if running, err := agent.Running(r); err != nil {
-			return err
-		} else if running {
-			return errorf("the agent is running; revai agent cancel first")
-		}
-		if err := agent.Reset(r); err != nil {
-			return err
-		}
-		return c.emit(map[string]any{"reset": true}, "forgot the agent's brief and discussion; the next request writes the brief anew")
-	case "cancel":
-		st, err := agent.Cancel(r)
-		if err != nil {
-			return err
-		}
-		if st == nil {
-			return errorf("the agent is not running")
-		}
-		return c.emit(map[string]any{"cancelled": st}, "cancelled the agent's "+string(st.Request)+" run")
-	case "review", "reply", "audit":
-	default:
-		return usageError{"expected review, reply, audit, cancel or reset"}
-	}
-	model := c.args.get("model")
-	if model == "" {
-		model = c.env.Model
-	}
-	out, err := agent.Run(r, agent.Request(what), agent.Options{Claude: c.env.Claude, Model: model, Effort: c.env.Effort, Environ: c.env.Environ})
-	if err != nil {
-		return err
-	}
-	var text []string
-	switch {
-	case out.Cancelled:
-		text = append(text, "cancelled")
-	case len(out.Runs) == 0 && what == "audit":
-		text = append(text, "no threads to audit")
-	case len(out.Runs) == 0:
-		text = append(text, "no threads are waiting on the agent")
-	}
-	for _, res := range out.Runs {
-		text = append(text, fmt.Sprintf("%s: %s ($%.2f, review total $%.2f)", res.Request, strings.TrimSpace(res.Result), res.Cost, res.TotalCost))
-		if len(res.Opened) > 0 {
-			text = append(text, "opened: "+strings.Join(res.Opened, " "))
-		}
-		for _, l := range []struct {
-			name string
-			ids  []string
-		}{{"addressed", res.Addressed}, {"needs work", res.NeedsWork}, {"untouched", res.Untouched}} {
-			if len(l.ids) > 0 {
-				text = append(text, l.name+": "+strings.Join(l.ids, " "))
-			}
-		}
-		if len(res.Unanswered) > 0 {
-			text = append(text, "unanswered: "+strings.Join(res.Unanswered, " "))
-		}
-	}
-	if len(out.Held) > 0 {
-		text = append(text, "left to you, waiting on the agent or with unposted sends: "+strings.Join(out.Held, " "))
-	}
-	if err := c.emit(out, strings.Join(text, "\n")); err != nil {
-		return err
-	}
-	for _, res := range out.Runs {
-		if res.IsError {
-			return errorf("agent reported an error: %s", res.Result)
-		}
-	}
-	return nil
-}
-
-func describeRun(run *agent.State) string {
-	if run == nil {
-		return "idle"
-	}
-	return fmt.Sprintf("running %s since %s", run.Request, run.StartedAt)
 }
 
 func cmdRead(c *ctx) error {

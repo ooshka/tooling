@@ -12,6 +12,22 @@ import (
 	"github.com/ooshka/tooling/internal/revai/threads"
 )
 
+// audit checks the threads on the PR against its latest commit.
+var audit = kind{
+	request:   Audit,
+	threads:   toAudit,
+	idle:      "no threads to audit",
+	writeTask: writeAudit,
+	answer:    &answer{schema: auditSchema, apply: applyAudit},
+}
+
+// AuditResult is an audit run's verdict on each thread.
+type AuditResult struct {
+	Addressed []string `json:"addressed,omitempty"`
+	NeedsWork []string `json:"needs_work,omitempty"`
+	Untouched []string `json:"untouched,omitempty"`
+}
+
 // toAudit re-places the local threads and returns the ones on the PR not yet
 // checked against HEAD, and those held back from the audit. It refuses unless
 // the PR's latest commit is checked out, since the agent judges the code it
@@ -51,8 +67,8 @@ func toAudit(r store.Review) (ids, held []string, err error) {
 	return ids, held, nil
 }
 
-// AuditSchema is the JSON Schema of an audit run's final answer.
-const AuditSchema = `{"type":"object","additionalProperties":false,` +
+// auditSchema is the JSON Schema of an audit run's final answer.
+const auditSchema = `{"type":"object","additionalProperties":false,` +
 	`"required":["summary","audits","discussion"],"properties":{` +
 	`"summary":{"type":"string"},` +
 	`"discussion":{"type":["string","null"]},` +
@@ -99,13 +115,14 @@ type auditAnswer struct {
 // applyAudit records an audit run's verdicts on the threads it was given.
 // A thread that was written to or resolved during the run, or whose verdict
 // comes without an explanation, is left as it was and reported unanswered.
-func applyAudit(r store.Review, given []model.Thread, head string, out claudeOutput, res *Result) error {
+func applyAudit(r store.Review, in Input, out claudeOutput, res *Result) error {
 	var ans auditAnswer
 	if err := decode(out, &ans); err != nil {
 		return err
 	}
 	res.Result = ans.Summary
-	for _, g := range given {
+	head := *in.Head
+	for _, g := range in.Threads {
 		i := slices.IndexFunc(ans.Audits, func(a ThreadAudit) bool { return a.Thread == g.ID })
 		if i < 0 {
 			res.Unanswered = append(res.Unanswered, g.ID)

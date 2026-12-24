@@ -57,7 +57,6 @@ hard-wrapped at 80.
 
 // Input is everything a run's prompt is built from.
 type Input struct {
-	Request    Request
 	Mode, Base string
 	Repo       string
 	Head       *string
@@ -68,16 +67,16 @@ type Input struct {
 	// rewrites it first.
 	BriefStale bool
 	Discussion string
-	// Threads are the threads a reply run answers or an audit run checks.
+	// Threads are the threads the run is about, if any.
 	Threads []model.Thread
 }
 
-// Prompt is the whole prompt of one run. The parts that change least come
+// prompt is the whole prompt of one run of k. The parts that change least come
 // first, so consecutive runs share a cacheable prefix.
-func Prompt(in Input) string {
+func prompt(k kind, in Input) string {
 	var b strings.Builder
 	b.WriteString(preamble)
-	b.WriteString("\n<instructions>\n" + instruction(string(in.Request)) + "</instructions>\n")
+	b.WriteString("\n<instructions>\n" + instruction(string(k.request)) + "</instructions>\n")
 
 	if in.BriefStale {
 		brief := prBrief
@@ -99,19 +98,7 @@ func Prompt(in Input) string {
 	}
 	b.WriteString("\n<discussion>\n" + discussion + "\n</discussion>\n")
 
-	if in.Request == Review {
-		b.WriteString("\nReview the change.\n")
-		return b.String()
-	}
-	if in.Request == Audit {
-		writeAudit(&b, in)
-		return b.String()
-	}
-	b.WriteString("\n<threads>\n")
-	for _, t := range in.Threads {
-		b.WriteString(renderThread(t, in.Repo))
-	}
-	b.WriteString("</threads>\n\nAnswer every thread above.\n")
+	k.writeTask(&b, in)
 	return b.String()
 }
 
@@ -177,48 +164,4 @@ func numbered(text string, a *model.Anchor) string {
 		fmt.Fprintf(&b, "%s%5d  %s\n", mark, i, lines[i-1])
 	}
 	return b.String()
-}
-
-// answerSchema is the JSON Schema a request's final answer is held to, or ""
-// when its answer is free text.
-func answerSchema(req Request) string {
-	switch req {
-	case Reply:
-		return AnswerSchema
-	case Audit:
-		return AuditSchema
-	}
-	return ""
-}
-
-// AnswerSchema is the JSON Schema of a reply run's final answer.
-const AnswerSchema = `{"type":"object","additionalProperties":false,` +
-	`"required":["summary","new_threads","replies","discussion"],"properties":{` +
-	`"summary":{"type":"string"},` +
-	`"discussion":{"type":["string","null"]},` +
-	`"new_threads":{"type":"array","items":{"type":"object","additionalProperties":false,` +
-	`"required":["from","path","lines","body"],"properties":{"from":{"type":"string"},` +
-	`"path":{"type":["string","null"]},"lines":{"type":["string","null"]},"body":{"type":"string"}}}},` +
-	`"replies":{"type":"array","items":{"type":"object","additionalProperties":false,` +
-	`"required":["thread","body"],"properties":{"thread":{"type":"string"},"body":{"type":"string"}}}}}}`
-
-// NewThread is a thread the developer asked, in thread From, to have opened.
-// Without a Path it is a general comment on the change.
-type NewThread struct {
-	From  string `json:"from"`
-	Path  string `json:"path"`
-	Lines string `json:"lines"`
-	Body  string `json:"body"`
-}
-
-// Answer is a reply run's final answer. Replies to one thread are added in
-// order. A nil Discussion leaves the record as it is.
-type Answer struct {
-	Summary    string      `json:"summary"`
-	Discussion *string     `json:"discussion"`
-	NewThreads []NewThread `json:"new_threads"`
-	Replies    []struct {
-		Thread string `json:"thread"`
-		Body   string `json:"body"`
-	} `json:"replies"`
 }
