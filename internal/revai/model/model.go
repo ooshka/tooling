@@ -56,6 +56,11 @@ type Message struct {
 
 func (m Message) IsRemote() bool { return strings.HasPrefix(m.Author, "remote:") }
 
+// Unposted reports whether m is a send that is not on the PR.
+func (m Message) Unposted() bool {
+	return m.Send != nil && (m.Send.State == "queued" || m.Send.State == "failed")
+}
+
 type Thread struct {
 	ID       string    `json:"id"`
 	Origin   string    `json:"origin"`
@@ -106,7 +111,7 @@ func (t Thread) Verdict() string {
 // against head. A thread waiting on the agent or with unposted sends does
 // not: another message would take the place of the developer's last word.
 func (t Thread) NeedsAudit(head string) bool {
-	return t.unaudited(head) && t.WaitingOn() != "agent" && !t.unposted()
+	return t.unaudited(head) && t.WaitingOn() != "agent" && !t.Unposted()
 }
 
 // AuditHeld reports whether head may bear on a thread that NeedsAudit leaves
@@ -114,7 +119,7 @@ func (t Thread) NeedsAudit(head string) bool {
 func (t Thread) AuditHeld(head string) bool {
 	if t.Remote == nil {
 		b := t.Baseline
-		return t.Status != "resolved" && t.unposted() && b != nil && b.SHA != nil && *b.SHA != head
+		return t.Status != "resolved" && t.Unposted() && b != nil && b.SHA != nil && *b.SHA != head
 	}
 	return t.unaudited(head) && !t.NeedsAudit(head)
 }
@@ -123,7 +128,8 @@ func (t Thread) unaudited(head string) bool {
 	return t.Remote != nil && t.Status != "resolved" && (t.Audit == nil || t.Audit.SHA != head)
 }
 
-func (t Thread) unposted() bool { return t.Sends("queued")+t.Sends("failed") > 0 }
+// Unposted reports whether the thread has sends that are not on the PR.
+func (t Thread) Unposted() bool { return t.Sends("queued")+t.Sends("failed") > 0 }
 
 // MoveTo changes where the thread's code is now, keeping the first anchor it
 // moves from as the baseline.
